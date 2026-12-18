@@ -2166,8 +2166,11 @@ impl Image {
     /// little-endian ELF64 image, and whether more were left unread. A
     /// loader stores `load base + addend` in the slot, and the addresses of
     /// this image assume a load base of zero.
+    ///
+    /// Decodes `DT_RELA`, `DT_RELR`, and `DT_ANDROID_RELR`.
     pub(crate) fn elf_relative_relocations(&self, limit: usize) -> Result<(Vec<(u64, u64)>, bool)> {
         const RELA_BYTES: u64 = 24;
+        const RELR_BYTES: u64 = 8;
         let mut found = Vec::new();
         if self.info.format != "elf" || !self.elf_metadata.little_endian_elf64 {
             return Ok((found, false));
@@ -2181,35 +2184,115 @@ impl Image {
             "aarch64" => 1027,
             _ => return Ok((found, false)),
         };
-        let (mut address, mut size) = (None, None);
+        let (mut rela_addr, mut rela_size) = (None, None);
+        let (mut relr_addr, mut relr_size) = (None, None);
+        let (mut android_relr_addr, mut android_relr_size) = (None, None);
         for row in dynamic.chunks_exact(16) {
-            match u64_at(row, 0, endian)? {
-                7 => address = address.or(Some(u64_at(row, 8, endian)?)),
-                8 => size = size.or(Some(u64_at(row, 8, endian)?)),
+            let tag = u64_at(row, 0, endian)?;
+            if tag == 0 {
+                break;
+            }
+            match tag {
+                7 => rela_addr = rela_addr.or(Some(u64_at(row, 8, endian)?)),
+                8 => rela_size = rela_size.or(Some(u64_at(row, 8, endian)?)),
+                35 => relr_size = relr_size.or(Some(u64_at(row, 8, endian)?)),
+                36 => relr_addr = relr_addr.or(Some(u64_at(row, 8, endian)?)),
+                0x6fff_e000 => {
+                    android_relr_addr = android_relr_addr.or(Some(u64_at(row, 8, endian)?))
+                }
+                0x6fff_e001 => {
+                    android_relr_size = android_relr_size.or(Some(u64_at(row, 8, endian)?))
+                }
                 _ => {}
             }
         }
-        let (Some(address), Some(size)) = (address, size) else {
-            return Ok((found, false));
-        };
-        let rows = size / RELA_BYTES;
-        let mut row = 0;
-        while row < rows {
-            let batch = (rows - row).min(2048);
-            let start = address
-                .checked_add(row * RELA_BYTES)
-                .context("ELF relocation table address overflow")?;
-            let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
-            for entry in bytes.chunks_exact(RELA_BYTES as usize) {
-                if u64_at(entry, 8, endian)? != relative {
-                    continue;
+        if let (Some(address), Some(size)) = (rela_addr, rela_size) {
+            let rows = size / RELA_BYTES;
+            let mut row = 0;
+            while row < rows {
+                let batch = (rows - row).min(2048);
+                let start = address
+                    .checked_add(row * RELA_BYTES)
+                    .context("ELF relocation table address overflow")?;
+                let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
+                for entry in bytes.chunks_exact(RELA_BYTES as usize) {
+                    if u64_at(entry, 8, endian)? != relative {
+                        continue;
+                    }
+                    if found.len() == limit {
+                        return Ok((found, true));
+                    }
+                    found.push((u64_at(entry, 0, endian)?, u64_at(entry, 16, endian)?));
                 }
-                if found.len() == limit {
-                    return Ok((found, true));
-                }
-                found.push((u64_at(entry, 0, endian)?, u64_at(entry, 16, endian)?));
+                row += batch;
             }
-            row += batch;
+        }
+        let mut slot_cache: (u64, Vec<u8>) = (0, Vec::new());
+        let mut read_slot_addend = |slot: u64| -> Option<u64> {
+            if let Some(delta) = slot.checked_sub(slot_cache.0)
+                && let Ok(at) = usize::try_from(delta)
+                && let Some(slice) = slot_cache.1.get(at..at + 8)
+            {
+                return u64_at(slice, 0, endian).ok();
+            }
+            let page = slot & !0xfff;
+            if let Ok(mapped) = self.read_mapped_prefix(page, 4096) {
+                let delta = (slot - page) as usize;
+                if let Some(slice) = mapped.bytes.get(delta..delta + 8) {
+                    let addend = u64_at(slice, 0, endian).ok();
+                    slot_cache = (page, mapped.bytes);
+                    return addend;
+                }
+            }
+            let mapped = self.read_mapped_bytes(slot, 8).ok()?;
+            u64_at(&mapped.bytes, 0, endian).ok()
+        };
+        for (address, size) in [
+            (relr_addr, relr_size),
+            (android_relr_addr, android_relr_size),
+        ] {
+            let (Some(address), Some(size)) = (address, size) else {
+                continue;
+            };
+            let rows = size / RELR_BYTES;
+            let mut row = 0;
+            let mut base = 0_u64;
+            while row < rows {
+                let batch = (rows - row).min(2048);
+                let start = address
+                    .checked_add(row * RELR_BYTES)
+                    .context("ELF RELR table address overflow")?;
+                let bytes = self.read_elf_metadata(start, batch * RELR_BYTES)?;
+                for entry in bytes.chunks_exact(RELR_BYTES as usize) {
+                    let word = u64_at(entry, 0, endian)?;
+                    if word & 1 == 0 {
+                        if let Some(addend) = read_slot_addend(word) {
+                            if found.len() >= limit {
+                                return Ok((found, true));
+                            }
+                            found.push((word, addend));
+                        }
+                        base = word.wrapping_add(RELR_BYTES);
+                    } else {
+                        let mut bits = word >> 1;
+                        let mut slot = base;
+                        while bits != 0 {
+                            if bits & 1 != 0
+                                && let Some(addend) = read_slot_addend(slot)
+                            {
+                                if found.len() >= limit {
+                                    return Ok((found, true));
+                                }
+                                found.push((slot, addend));
+                            }
+                            bits >>= 1;
+                            slot = slot.wrapping_add(RELR_BYTES);
+                        }
+                        base = base.wrapping_add(63 * RELR_BYTES);
+                    }
+                }
+                row += batch;
+            }
         }
         Ok((found, false))
     }
@@ -12718,6 +12801,64 @@ mod tests {
                 .to_string()
                 .contains("file size exceeds its memory size")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn elf_relative_relocations_decodes_dt_relr_and_android_relr() -> Result<()> {
+        use object::elf::{EM_AARCH64, ET_DYN, PF_R, PT_DYNAMIC, PT_LOAD};
+
+        for (tag_addr, tag_size) in [(36_u64, 35_u64), (0x6fff_e000_u64, 0x6fff_e001_u64)] {
+            let mut bytes = vec![0_u8; 0x300];
+            bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            bytes[16..18].copy_from_slice(&ET_DYN.0.to_le_bytes());
+            bytes[18..20].copy_from_slice(&EM_AARCH64.0.to_le_bytes());
+            bytes[20..24].copy_from_slice(&1_u32.to_le_bytes());
+            bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+            bytes[52..54].copy_from_slice(&64_u16.to_le_bytes());
+            bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+            bytes[56..58].copy_from_slice(&2_u16.to_le_bytes());
+            for (start, ty, offset, size) in
+                [(64, PT_LOAD, 0_u64, 0x300_u64), (120, PT_DYNAMIC, 0xc0, 64)]
+            {
+                bytes[start..start + 4].copy_from_slice(&ty.0.to_le_bytes());
+                bytes[start + 4..start + 8].copy_from_slice(&PF_R.0.to_le_bytes());
+                bytes[start + 8..start + 16].copy_from_slice(&offset.to_le_bytes());
+                bytes[start + 16..start + 24].copy_from_slice(&(0x1000 + offset).to_le_bytes());
+                bytes[start + 32..start + 40].copy_from_slice(&size.to_le_bytes());
+                bytes[start + 40..start + 48].copy_from_slice(&size.to_le_bytes());
+            }
+            // Dynamic table at 0xc0: RELR table at 0x1100 (offset 0x100), size 16.
+            for (row, (tag, value)) in [(tag_addr, 0x1100_u64), (tag_size, 16), (0, 0)]
+                .into_iter()
+                .enumerate()
+            {
+                let at = 0xc0 + 16 * row;
+                bytes[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+                bytes[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+            }
+            // RELR entries at 0x100 (vaddr 0x1100):
+            // 1) even address 0x1200 -> slot 0x1200, base = 0x1208
+            // 2) bitmap 0b1011 (bits 0 and 1 -> 0x1208 and 0x1218) shifted by 1 => (0b101 << 1) | 1 = 0b1011
+            bytes[0x100..0x108].copy_from_slice(&0x1200_u64.to_le_bytes());
+            bytes[0x108..0x110].copy_from_slice(&0b1011_u64.to_le_bytes());
+            // Target addends stored in the slots at offset 0x200 (0x1200), 0x208 (0x1208), 0x218 (0x1218).
+            bytes[0x200..0x208].copy_from_slice(&0x1040_u64.to_le_bytes());
+            bytes[0x208..0x210].copy_from_slice(&0x1080_u64.to_le_bytes());
+            bytes[0x218..0x220].copy_from_slice(&0x10c0_u64.to_le_bytes());
+
+            let image = Image::open_snapshot_bytes(Path::new("relr.elf"), Arc::from(&bytes[..]))?;
+            let (rels, cut) = image.elf_relative_relocations(100)?;
+            assert!(!cut);
+            assert_eq!(
+                rels,
+                vec![(0x1200, 0x1040), (0x1208, 0x1080), (0x1218, 0x10c0)]
+            );
+
+            let (limited, cut_limit) = image.elf_relative_relocations(2)?;
+            assert!(cut_limit);
+            assert_eq!(limited, vec![(0x1200, 0x1040), (0x1208, 0x1080)]);
+        }
         Ok(())
     }
 }
