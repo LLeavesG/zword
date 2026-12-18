@@ -1323,3 +1323,257 @@ fn a_prototype_structure_is_the_least_a_frame_object_holds() {
     let assumed = "a callee given a frame address touches only the object there";
     assert!(named.contains(assumed), "{named}");
 }
+
+fn store_table_bytes(count: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let frame_bytes = (count * 8) as u32;
+    let mut sub = vec![0x48, 0x81, 0xec];
+    sub.extend_from_slice(&frame_bytes.to_le_bytes());
+    out.push(sub);
+    for i in 0..count {
+        let disp = (i * 8) as u32;
+        let mut st = vec![0x48, 0x89, 0xb4, 0x24];
+        st.extend_from_slice(&disp.to_le_bytes());
+        out.push(st);
+    }
+    // lea rdi, [rsp]
+    out.push(vec![0x48, 0x8d, 0x3c, 0x24]);
+    // call sub_9000
+    out.push(vec![0xe8, 0]);
+    // mov rax, [rsp]
+    out.push(vec![0x48, 0x8b, 0x04, 0x24]);
+    // add rax, [rsp + (count - 1) * 8]
+    let last_disp = ((count - 1) * 8) as u32;
+    let mut add = vec![0x48, 0x03, 0x84, 0x24];
+    add.extend_from_slice(&last_disp.to_le_bytes());
+    out.push(add);
+    let mut ep = vec![0x48, 0x81, 0xc4];
+    ep.extend_from_slice(&frame_bytes.to_le_bytes());
+    out.push(ep);
+    out.push(vec![0xc3]);
+    out
+}
+
+#[test]
+fn homogeneous_64_element_table_is_frame_array_and_keeps_archived_parity() {
+    let raw = store_table_bytes(64);
+    let slices: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
+    let (_, before_arrays) = texts_under(profile::before_frame_arrays(), "elf", &[], &slices);
+    has(&before_arrays, "struct s_1000_1 local_200;");
+    assert!(
+        before_arrays.contains("sub_9000(&local_200)"),
+        "{before_arrays}"
+    );
+
+    let (_, after) = texts("elf", &[], &slices);
+    has(&after, "uint64_t local_200[64];");
+    assert!(after.contains("local_200[0] = "), "{after}");
+    assert!(after.contains("local_200[63] = "), "{after}");
+    assert!(after.contains("sub_9000(local_200)"), "{after}");
+    has(&after, "return local_200[0] + local_200[63];");
+    assert!(!after.contains("struct s_"), "{after}");
+    assert!(!after.contains("&local_200"), "{after}");
+    assert!(!after.contains("rsp - "), "{after}");
+
+    let g = block("elf", &slices);
+    let output = run_with(
+        &g,
+        profile::current(),
+        &Named {
+            format: "elf",
+            names: &[],
+        },
+    );
+    let types = output.decompilation.library_types.as_ref().unwrap();
+    let row = types
+        .inferred
+        .iter()
+        .find(|row| row.name == "local_200")
+        .expect("metadata row for local_200");
+    assert_eq!(row.ty, "uint64_t[64]");
+    assert_eq!(row.c_type, "uint64_t[64]");
+}
+
+#[test]
+fn homogeneous_80_element_table_bypasses_max_fields_and_max_structs() {
+    let raw = store_table_bytes(80);
+    let slices: Vec<&[u8]> = raw.iter().map(Vec::as_slice).collect();
+    let (_, before_arrays) = texts_under(profile::before_frame_arrays(), "elf", &[], &slices);
+    // Before FRAME_ARRAYS, >64 fields hits MAX_FIELDS and collapses to raw memory.
+    assert!(
+        before_arrays.contains("*(uint64_t*)(rsp - 0x280)"),
+        "{before_arrays}"
+    );
+    assert!(!before_arrays.contains("local_280"), "{before_arrays}");
+
+    let (_, after) = texts("elf", &[], &slices);
+    has(&after, "uint64_t local_280[80];");
+    assert!(after.contains("local_280[0] = "), "{after}");
+    assert!(after.contains("local_280[79] = "), "{after}");
+    assert!(after.contains("sub_9000(local_280)"), "{after}");
+    has(&after, "return local_280[0] + local_280[79];");
+    assert!(!after.contains("struct s_"), "{after}");
+    assert!(!after.contains("rsp - "), "{after}");
+}
+
+#[test]
+fn canary_adjacent_table_stops_before_canary_and_callee_saves() {
+    let mut g = super::macho_cleanup::tests::fixture();
+    g.architecture = "x86_64".to_owned();
+    g.format = "elf".to_owned();
+    g.exception_cleanup = None;
+    g.status = AnalysisStatus::Complete;
+    g.entry = ENTRY;
+    g.warnings.clear();
+    g.call_targets.clear();
+    let template = g.blocks[0].instructions[0].clone();
+
+    // push rbx; sub rsp, 0x208 (rbx at -8, canary at -0x10, 64*u64 table at -0x210..-0x10)
+    // mov rax, fs:[0x28]; mov [rsp + 0x200], rax
+    let mut b0_bytes: Vec<(&str, Vec<u8>)> = vec![
+        ("next", vec![0x53]),
+        ("next", vec![0x48, 0x81, 0xec, 0x08, 0x02, 0x00, 0x00]),
+        (
+            "next",
+            vec![0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00],
+        ),
+        ("next", vec![0x48, 0x89, 0x84, 0x24, 0x00, 0x02, 0x00, 0x00]),
+    ];
+    for i in 0..64u32 {
+        let disp = i * 8;
+        let mut st = vec![0x48, 0x89, 0xb4, 0x24];
+        st.extend_from_slice(&disp.to_le_bytes());
+        b0_bytes.push(("next", st));
+    }
+    // lea rdi, [rsp]; call sub_9000
+    b0_bytes.push(("next", vec![0x48, 0x8d, 0x3c, 0x24]));
+    b0_bytes.push(("call", vec![0xe8, 0]));
+    // mov rcx, [rsp + 0x200]; xor rcx, fs:[0x28]; je ok (after 5-byte fail call)
+    b0_bytes.push(("next", vec![0x48, 0x8b, 0x8c, 0x24, 0x00, 0x02, 0x00, 0x00]));
+    b0_bytes.push((
+        "next",
+        vec![0x64, 0x48, 0x33, 0x0c, 0x25, 0x28, 0x00, 0x00, 0x00],
+    ));
+    b0_bytes.push(("cond_branch", vec![0x0f, 0x84, 5, 0, 0, 0]));
+
+    let mut addr = ENTRY;
+    let mut b0_records = Vec::new();
+    for (flow, raw) in &b0_bytes {
+        let bytes = if *flow == "call" {
+            let target = CALLEES + 0x10 * u64::from(raw[1]);
+            g.call_targets.push(target);
+            let rel = (target as i64 - (addr as i64 + 5)) as i32;
+            let mut c = vec![0xe8];
+            c.extend_from_slice(&rel.to_le_bytes());
+            c
+        } else {
+            raw.clone()
+        };
+        let mut rec = template.clone();
+        rec.address = addr;
+        rec.size = bytes.len() as u32;
+        rec.bytes = crate::analysis::RecordBytes::new(&bytes);
+        rec.flow = (*flow).into();
+        rec.text = String::new();
+        rec.successors.clear();
+        addr += bytes.len() as u64;
+        b0_records.push(rec);
+    }
+    let fail_addr = addr;
+    let ok_addr = fail_addr + 5;
+    b0_records.last_mut().unwrap().successors = smallvec::smallvec![ok_addr, fail_addr];
+
+    let fail_target = CALLEES + 0x20;
+    g.call_targets.push(fail_target);
+    let fail_rel = (fail_target as i64 - (fail_addr as i64 + 5)) as i32;
+    let mut fail_bytes = vec![0xe8];
+    fail_bytes.extend_from_slice(&fail_rel.to_le_bytes());
+    let mut fail_rec = template.clone();
+    fail_rec.address = fail_addr;
+    fail_rec.size = 5;
+    fail_rec.bytes = crate::analysis::RecordBytes::new(&fail_bytes);
+    fail_rec.flow = "call".into();
+    fail_rec.text = String::new();
+    fail_rec.successors.clear();
+
+    let ok_raw: [&[u8]; 4] = [
+        &[0x48, 0x8b, 0x04, 0x24],
+        &[0x48, 0x81, 0xc4, 0x08, 0x02, 0x00, 0x00],
+        &[0x5b],
+        &[0xc3],
+    ];
+    let mut ok_addr_cur = ok_addr;
+    let mut ok_records = Vec::new();
+    for (idx, bytes) in ok_raw.iter().enumerate() {
+        let mut rec = template.clone();
+        rec.address = ok_addr_cur;
+        rec.size = bytes.len() as u32;
+        rec.bytes = crate::analysis::RecordBytes::new(bytes);
+        rec.flow = if idx + 1 == ok_raw.len() {
+            "return"
+        } else {
+            "next"
+        }
+        .into();
+        rec.text = String::new();
+        rec.successors.clear();
+        ok_addr_cur += bytes.len() as u64;
+        ok_records.push(rec);
+    }
+
+    g.instruction_count = b0_records.len() + 1 + ok_records.len();
+    g.blocks = vec![
+        Block {
+            start: ENTRY,
+            instructions: b0_records,
+            successors: smallvec::smallvec![ok_addr, fail_addr],
+        },
+        Block {
+            start: fail_addr,
+            instructions: vec![fail_rec],
+            successors: smallvec::SmallVec::new(),
+        },
+        Block {
+            start: ok_addr,
+            instructions: ok_records,
+            successors: smallvec::SmallVec::new(),
+        },
+    ];
+    g.limits.max_instructions = 4096;
+    g.limits.max_blocks = 256;
+
+    let source = Named {
+        format: "elf",
+        names: &["consume", "consume_inner", "__stack_chk_fail"],
+    };
+    let after = run_with(&g, profile::current(), &source)
+        .decompilation
+        .text();
+    has(&after, "uint64_t local_210[64];");
+    assert!(after.contains("consume(local_210)"), "{after}");
+    assert!(!after.contains("struct s_"), "{after}");
+    assert!(!after.contains("pad_"), "{after}");
+    assert!(!after.contains("rsp - "), "{after}");
+}
+
+#[test]
+fn small_or_sparse_structs_remain_structs_under_frame_arrays() {
+    // 2 heterogeneous fields at offsets 0 (32-bit) and 8 (64-bit): stays struct s_1000_1.
+    let (_, after) = texts(
+        "elf",
+        &[],
+        &[
+            &[0x48, 0x83, 0xec, 0x48],
+            &[0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00],
+            &[0x48, 0x89, 0x74, 0x24, 0x28],
+            &[0x48, 0x8d, 0x7c, 0x24, 0x20],
+            &[0xe8, 0],
+            &[0x8b, 0x44, 0x24, 0x20],
+            &[0x48, 0x03, 0x44, 0x24, 0x28],
+            &[0x48, 0x83, 0xc4, 0x48],
+            &[0xc3],
+        ],
+    );
+    has(&after, "struct s_1000_1 local_28;");
+    assert!(!after.contains("local_28["), "{after}");
+}

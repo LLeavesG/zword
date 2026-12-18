@@ -829,13 +829,16 @@ enum AssignFold {
 }
 
 /// What an assignment a test reads sets: a variable, a frame slot the
-/// inferred-types layer names (by its index and width), or a field of a
-/// frame object (by the object's index and the field's offset and width).
+/// inferred-types layer names (by its index and width), a field of a
+/// frame object (by the object's index and the field's offset and width), or
+/// an element of a frame array (by the array's index, element index, and
+/// width).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FoldTarget {
     Var(VarIx),
     Slot(usize, u16),
     Field(usize, u64, u16),
+    ArrayElem(usize, u64, u16),
 }
 
 /// Whether `text` names `name` exactly once as a whole word (a frame
@@ -1862,7 +1865,9 @@ impl Printer<'_> {
             let pointer = if operation {
                 self.decls.pointer_loads.contains_key(&id) || self.pointer_step_of(id)
             } else {
-                (self.pointer_expression(id) && self.decls.taken_slot(id).is_none())
+                (self.pointer_expression(id)
+                    && (self.decls.taken_slot(id).is_none()
+                        || self.decls.taken_array(id) == Some(bits)))
                     || (self.tree.var(id).is_none()
                         && matches!(self.function.value(id).op, Op::Const(c) if c.get() == 0))
             };
@@ -2628,10 +2633,15 @@ impl Printer<'_> {
             && let Some((index, named)) = self.decls.taken_slot(id)
         {
             // The use-types layer: an address inside a frame object is
-            // the address of the field that starts there.
+            // the address of the field that starts there; for a frame array
+            // the base decays without `&` and an interior address is `&arr[i]`.
             let name = match self.decls.inner_fields.get(&id) {
                 Some(field) => format!("&{}.{}", named.name(), field.name()),
-                None => format!("&{}", named.name()),
+                None => match self.decls.inner_array_elems.get(&id) {
+                    Some(&elem) => format!("&{}[{elem}]", named.name()),
+                    None if self.decls.frame_arrays.contains_key(&index) => named.name(),
+                    None => format!("&{}", named.name()),
+                },
             };
             self.token(line, &name, TokenKind::Local, value.origin, value.basis);
             self.named_used[index] = true;
@@ -3151,7 +3161,7 @@ impl Printer<'_> {
             && let Some(targets) = self.decls.zero_stores.get(&id).cloned()
         {
             self.cite(line, address);
-            for (position, (index, field)) in targets.into_iter().enumerate() {
+            for (position, (index, piece)) in targets.into_iter().enumerate() {
                 let Some(named) = self.decls.named.get(index).copied() else {
                     continue;
                 };
@@ -3167,18 +3177,82 @@ impl Printer<'_> {
                     place_entity(named.place),
                     None,
                 );
-                if let Some(field) = field {
-                    line.text.push('.');
-                    self.token(
-                        line,
-                        &field.name(),
-                        TokenKind::Field,
-                        value.origin,
-                        Basis::Assumed,
-                    );
+                match piece {
+                    super::inferred_types::ZeroPiece::Slot => {}
+                    super::inferred_types::ZeroPiece::Field(field) => {
+                        line.text.push('.');
+                        self.token(
+                            line,
+                            &field.name(),
+                            TokenKind::Field,
+                            value.origin,
+                            Basis::Assumed,
+                        );
+                    }
+                    super::inferred_types::ZeroPiece::ArrayElem(elem) => {
+                        line.text.push('[');
+                        self.token(
+                            line,
+                            &elem.to_string(),
+                            TokenKind::Literal,
+                            value.origin,
+                            Basis::Assumed,
+                        );
+                        self.token(line, "]", TokenKind::Operator, value.origin, value.basis);
+                    }
                 }
                 self.named_used[index] = true;
             }
+            return;
+        }
+        // The frame-arrays layer: an element of a homogeneous frame array,
+        // `local_400[i]`; a load of fewer bits is the element's low bits,
+        // and one kept in a typed pointer is converted to it.
+        if self.inferred()
+            && !self.decls.array_elem_at.is_empty()
+            && let Some((index, elem, _, low)) = self.decls.array_element(address, bits)
+            && let Some(named) = self.decls.named.get(index)
+        {
+            if !low
+                && !self.decls.pointer_loads.contains_key(&id)
+                && self.folds_here(
+                    line,
+                    FoldTarget::ArrayElem(index, elem, bits),
+                    &[address, id],
+                )
+            {
+                self.named_used[index] = true;
+                return;
+            }
+            match self.decls.pointer_loads.get(&id) {
+                Some(&width) => self.cast(
+                    line,
+                    id,
+                    &ShortText::formatted(format_args!("uint{width}_t *")),
+                ),
+                None if low => self.cast(line, id, &type_name(bits)),
+                None => {}
+            }
+            self.cite(line, address);
+            self.token_with(
+                line,
+                &named.name(),
+                TokenKind::Local,
+                value.origin,
+                value.basis,
+                place_entity(named.place),
+                None,
+            );
+            line.text.push('[');
+            self.token(
+                line,
+                &elem.to_string(),
+                TokenKind::Literal,
+                value.origin,
+                Basis::Assumed,
+            );
+            self.token(line, "]", TokenKind::Operator, value.origin, value.basis);
+            self.named_used[index] = true;
             return;
         }
         // The use-types layer: a field of a frame object
@@ -3605,7 +3679,11 @@ impl Printer<'_> {
                     return None;
                 };
                 let bits = self.bits(v);
-                if let Some((index, field, false)) = self.decls.object_field(addr, bits) {
+                if let Some((index, elem, _, false)) = self.decls.array_element(addr, bits) {
+                    let named = self.decls.named.get(index)?;
+                    let name = format!("{}[{elem}]", named.name());
+                    (FoldTarget::ArrayElem(index, elem, bits), Some(name))
+                } else if let Some((index, field, false)) = self.decls.object_field(addr, bits) {
                     let named = self.decls.named.get(index)?;
                     let name = format!("{}.{}", named.name(), field.name());
                     (FoldTarget::Field(index, field.offset, bits), Some(name))
@@ -8854,6 +8932,32 @@ impl Printer<'_> {
                 lines.push(line);
             }
         }
+        // The frame-arrays layer: homogeneous escaping stack arrays, one per
+        // line (`uint64_t local_400[64];`).
+        for (index, named) in self.decls.named.iter().enumerate() {
+            let Some(&array) = self.decls.frame_arrays.get(&index) else {
+                continue;
+            };
+            if !self.named_used[index] {
+                continue;
+            }
+            let mut line = self.line(1);
+            line.text.push_str(&type_name(array.bits));
+            line.text.push(' ');
+            let name = self.decls.named_name(named);
+            let entity = place_entity(named.place);
+            self.token_with(
+                &mut line,
+                &name,
+                TokenKind::Local,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+                entity,
+                None,
+            );
+            let _ = write!(line.text, "[{}];", array.count);
+            lines.push(line);
+        }
         // The stack buffers of the readable-text layer, first.
         let buffers = if self.readable_text {
             types
@@ -9731,6 +9835,7 @@ fn emit_with(
                     .has_slot_types()
                     .then_some(&library_slot as &dyn Fn(i64) -> Option<_>),
                 effect_operands: profile.has_frame_effect_operands(),
+                frame_arrays: profile.has_frame_arrays(),
             }),
             profile.has_exact_casts(),
             // The struct-types layer names its structures after the entry.
@@ -10228,6 +10333,39 @@ fn emit_with(
             role: format!(
                 "a frame object of {:#x} bytes whose address is let go of; every access inside it is a field at a constant offset",
                 layout.size
+            ),
+        });
+    }
+    // The frame-arrays layer: the homogeneous escaping frame arrays, each
+    // labelled inferred with its element type and count.
+    let mut arrays: Vec<(usize, super::inferred_types::FrameArray)> = decls
+        .frame_arrays
+        .iter()
+        .map(|(&slot, &array)| (slot, array))
+        .collect();
+    arrays.sort_unstable_by_key(|&(slot, _)| slot);
+    for (slot, array) in arrays {
+        let Some(named) = decls.named.get(slot) else {
+            continue;
+        };
+        let report = library_types.get_or_insert_with(|| super::library_types::LibraryTypes {
+            basis: "inferred".to_owned(),
+            ..super::library_types::LibraryTypes::default()
+        });
+        if report.inferred.len() >= super::library_types::MAX_REPORTED {
+            break;
+        }
+        let ty = format!("{}[{}]", type_name(array.bits), array.count);
+        let bytes = array.count * u64::from(array.bits / 8);
+        report.inferred.push(super::library_types::TypedName {
+            name: named.name(),
+            kind: "local".to_owned(),
+            c_type: ty.clone(),
+            ty,
+            source: "inferred_from_use".to_owned(),
+            via: Vec::new(),
+            role: format!(
+                "a frame array of {bytes:#x} bytes whose address is let go of; every access inside it is an aligned element"
             ),
         });
     }
