@@ -487,8 +487,8 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
     // the tail jump bits over them, and the slot types over those.
     assert_eq!(
         elf,
-        profile::with_slot_layers(profile::with_tail_jumps(profile::with_arm_operands(
-            profile::with_expressions(previous)
+        profile::with_table_literals(profile::with_slot_layers(profile::with_tail_jumps(
+            profile::with_arm_operands(profile::with_expressions(previous))
         )))
     );
     // The other lazy twins of `current()` (constant literals, library

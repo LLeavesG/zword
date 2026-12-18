@@ -8455,6 +8455,7 @@ mod tests {
                 | (7 << 100)
                 | (1 << 110)
                 | (1 << 115)
+                | (1 << 117)
                 | (3 << 120)
                 | profile::X64_LOCAL_TYPE_OFFSETS
                 | profile::CALL_POINTERS_PROFILE_OFFSET
@@ -8465,6 +8466,7 @@ mod tests {
                 | (7 << 100)
                 | (1 << 110)
                 | (1 << 115)
+                | (1 << 117)
                 | (3 << 120)
                 | profile::X64_LOCAL_TYPE_OFFSETS
                 | profile::CALL_POINTERS_PROFILE_OFFSET
@@ -8494,7 +8496,7 @@ mod tests {
         );
         assert_eq!(
             after.profile.id ^ arguments.profile.id,
-            (1 << 115) | profile::CALL_POINTERS_PROFILE_OFFSET
+            (1 << 115) | (1 << 117) | profile::CALL_POINTERS_PROFILE_OFFSET
         );
         let saved_tails = save_output_for_sweep(&root.0, BINARY_ID, &graph_id, &tails, Some(&log))?;
         let saved_owners =
@@ -8591,7 +8593,7 @@ mod tests {
         );
         assert_eq!(
             now.id ^ previous.id,
-            (3 << 114) | profile::CALL_POINTERS_PROFILE_OFFSET
+            (3 << 114) | (1 << 117) | profile::CALL_POINTERS_PROFILE_OFFSET
         );
         assert_eq!(
             source_digest_for_profile(owners.id),
@@ -8643,7 +8645,7 @@ mod tests {
         );
         assert_eq!(
             arguments.profile.id ^ current.profile.id,
-            (1 << 115) | profile::CALL_POINTERS_PROFILE_OFFSET
+            (1 << 115) | (1 << 117) | profile::CALL_POINTERS_PROFILE_OFFSET
         );
         assert_eq!(
             with_owners.decompilation.text(),
@@ -9070,6 +9072,7 @@ mod tests {
                 | 1 << 112
                 | 1 << 114
                 | 1 << 115
+                | 1 << 117
                 | 1 << 120
                 | 1 << 121
                 | 1 << 122
@@ -9148,8 +9151,8 @@ mod tests {
             &pipeline::Context::for_profile(profile::before_code_addresses()),
         );
         assert_eq!(
-            profile::with_slot_layers(profile::with_tail_jumps(profile::with_arm_operands(
-                profile::with_expressions(old.profile)
+            profile::with_table_literals(profile::with_slot_layers(profile::with_tail_jumps(
+                profile::with_arm_operands(profile::with_expressions(old.profile))
             ))),
             pipeline::run(&graph, &pipeline::Context::current()).profile
         );

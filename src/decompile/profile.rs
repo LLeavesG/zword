@@ -501,6 +501,10 @@ impl PassSet {
     /// Bit 115. A frame object whose address known prototypes take as one
     /// structure is declared with that type.
     pub const NAMED_OBJECTS: Self = Self(1 << 107);
+    /// Bit 117. Cache constant literal lookups by unique address and
+    /// decouple the raw section byte-scan budget from zero-I/O table
+    /// lookups (`literals`, `names`).
+    pub const TABLE_LITERALS: Self = Self(1 << 109);
     /// Bit 123. Pointer argument evidence across x86-64 calls.
     pub const CALL_POINTERS: Self = Self(1 << 115);
     /// Bit 124. The width an x86-64 callee reads of a register it is
@@ -1192,6 +1196,10 @@ impl SemanticProfile {
         self.passes.contains(PassSet::NAMED_OBJECTS)
     }
 
+    pub(crate) const fn has_table_literals(&self) -> bool {
+        self.passes.contains(PassSet::TABLE_LITERALS)
+    }
+
     pub(crate) const fn has_call_pointers(&self) -> bool {
         self.passes.contains(PassSet::CALL_POINTERS)
     }
@@ -1617,6 +1625,7 @@ const POINTER_SLOT_OFFSETS: ProfileId = SLOT_TYPES_PROFILE_OFFSET | BYTE_ACCESS_
 /// Bits 114 and 115 stand over the layers above, whatever their numbers.
 const ARGUMENT_SLOTS_PROFILE_OFFSET: ProfileId = 1 << 114;
 const NAMED_OBJECTS_PROFILE_OFFSET: ProfileId = 1 << 115;
+const TABLE_LITERALS_PROFILE_OFFSET: ProfileId = 1 << 117;
 const SLOT_TYPE_OFFSETS: ProfileId = ARGUMENT_SLOTS_PROFILE_OFFSET | NAMED_OBJECTS_PROFILE_OFFSET;
 /// The x86-64 type layers above the ARM32 byte runs. A sweep takes them as
 /// one key.
@@ -1673,7 +1682,8 @@ const RENDERING_OFFSETS: ProfileId = EXPRESSION_OFFSETS
     | X64_ARGUMENT_OFFSETS
     | BYTE_RUNS_PROFILE_OFFSET
     | X64_LOCAL_TYPE_OFFSETS
-    | SLOT_TYPE_OFFSETS;
+    | SLOT_TYPE_OFFSETS
+    | TABLE_LITERALS_PROFILE_OFFSET;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
@@ -2366,6 +2376,9 @@ fn lazy_twin_shared(
         }
         if lazy & NAMED_OBJECTS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::NAMED_OBJECTS);
+        }
+        if lazy & TABLE_LITERALS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::TABLE_LITERALS);
         }
         if lazy & CODE_ADDRESSES_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::CODE_ADDRESSES);
@@ -3786,11 +3799,12 @@ pub(crate) fn before_unwind_owners() -> &'static SemanticProfile {
 pub(crate) fn before_frame_cursors() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        // Bits 111, 112, 114 and 115 stand over the bits from 120 on.
+        // Bits 111, 112, 114, 115 and 117 stand over the bits from 120 on.
         RENDERING_OFFSETS
             & (FRAME_CURSORS_PROFILE_OFFSET - 1)
             & !POINTER_SLOT_OFFSETS
-            & !SLOT_TYPE_OFFSETS,
+            & !SLOT_TYPE_OFFSETS
+            & !TABLE_LITERALS_PROFILE_OFFSET,
         0,
     )
 }
@@ -3918,6 +3932,15 @@ pub(crate) fn with_named_objects(base: &'static SemanticProfile) -> &'static Sem
     with_offsets(base, NAMED_OBJECTS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
+pub(crate) fn before_table_literals() -> &'static SemanticProfile {
+    with_named_objects(before_named_objects())
+}
+
+pub(crate) fn with_table_literals(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, TABLE_LITERALS_PROFILE_OFFSET, 0)
+}
+
 fn without_rendering(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, RENDERING_OFFSETS)
 }
@@ -3972,7 +3995,11 @@ fn select_rendering(
     } else {
         EXPRESSION_OFFSETS | TAIL_JUMP_OFFSETS
     };
-    with_offsets(base, requested & allowed, 0)
+    with_offsets(
+        base,
+        requested & (allowed | TABLE_LITERALS_PROFILE_OFFSET),
+        0,
+    )
 }
 
 pub(crate) fn before_x64_call_evidence() -> &'static SemanticProfile {
@@ -6007,7 +6034,7 @@ mod tests {
         );
         assert_eq!(
             wide >> 64,
-            481053114367 | (7 << 26) | (7 << 46) | (3 << 50) | (31 << 56) | (7 << 61)
+            481053114367 | (7 << 26) | (7 << 46) | (11 << 50) | (31 << 56) | (7 << 61)
         );
         assert_eq!(id_json(wide), format!("\"{wide}\""));
         assert_eq!(id_json(ProfileId::MAX), format!("\"{}\"", ProfileId::MAX));
@@ -6106,14 +6133,14 @@ mod tests {
         // The TCHANGE layer above it selects neither graph.
         assert_eq!(
             for_graph(current(), &exit),
-            with_slot_layers(with_tail_jumps(with_arm_operands(with_expressions(
-                selected
+            with_table_literals(with_slot_layers(with_tail_jumps(with_arm_operands(
+                with_expressions(selected)
             ))))
         );
         assert_eq!(
             for_graph(current(), &unmarked),
-            with_slot_layers(with_tail_jumps(with_arm_operands(with_expressions(
-                for_graph(before, &unmarked)
+            with_table_literals(with_slot_layers(with_tail_jumps(with_arm_operands(
+                with_expressions(for_graph(before, &unmarked))
             ))))
         );
     }
@@ -6762,7 +6789,8 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            NAMED_OBJECTS_PROFILE_OFFSET
+            TABLE_LITERALS_PROFILE_OFFSET
+                + NAMED_OBJECTS_PROFILE_OFFSET
                 + ARGUMENT_SLOTS_PROFILE_OFFSET
                 + CALL_WIDTHS_PROFILE_OFFSET
                 + POINTER_USES_PROFILE_OFFSET
@@ -7417,8 +7445,12 @@ mod tests {
                     (previous, previous)
                 };
                 assert_eq!(for_graph(before_slot_types(), &graph), runs);
-                assert_eq!(latest, with_byte_access(with_slot_types(stacked)));
+                assert_eq!(
+                    latest,
+                    with_table_literals(with_byte_access(with_slot_types(stacked)))
+                );
             }
+            assert!(latest.has_table_literals());
             assert_eq!(latest.has_byte_runs(), byte_runs);
             let argument_slots =
                 byte_runs || (architecture == "i386" && graph.format.as_str() == "pe");
@@ -7595,6 +7627,7 @@ mod tests {
             BYTE_ACCESS_PROFILE_OFFSET,
             ARGUMENT_SLOTS_PROFILE_OFFSET,
             NAMED_OBJECTS_PROFILE_OFFSET,
+            TABLE_LITERALS_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -7824,6 +7857,8 @@ mod tests {
                 combinations.extend([layers, layers | low, layers | newest, layers | special]);
             }
         }
+        combinations.push(TABLE_LITERALS_PROFILE_OFFSET);
+        combinations.push(LAZY_OFFSETS & !TABLE_LITERALS_PROFILE_OFFSET);
         combinations.push(LAZY_OFFSETS);
         combinations.retain(|&lazy| lazy != 0);
         combinations.sort_unstable();
@@ -8205,6 +8240,10 @@ mod tests {
                 assert_eq!(
                     twin.has_named_objects(),
                     lazy & NAMED_OBJECTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_table_literals(),
+                    lazy & TABLE_LITERALS_PROFILE_OFFSET != 0
                 );
                 assert_eq!(twin.has_linux_exit(), lazy & LINUX_EXIT_PROFILE_OFFSET != 0);
                 assert_eq!(with_offsets(twin, 0, lazy), row);
@@ -8871,7 +8910,10 @@ mod tests {
         let stack_slots = before_named_objects();
         assert_eq!(stack_slots.id, called.id | ARGUMENT_SLOTS_PROFILE_OFFSET);
         assert_eq!(profile(stack_slots.id), Some(stack_slots));
-        assert_eq!(current().id, stack_slots.id | NAMED_OBJECTS_PROFILE_OFFSET);
+        let named = before_table_literals();
+        assert_eq!(named.id, stack_slots.id | NAMED_OBJECTS_PROFILE_OFFSET);
+        assert_eq!(profile(named.id), Some(named));
+        assert_eq!(current().id, named.id | TABLE_LITERALS_PROFILE_OFFSET);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             current().passes,
@@ -8890,6 +8932,7 @@ mod tests {
                 .union(PassSet::BYTE_ACCESS)
                 .union(PassSet::ARGUMENT_SLOTS)
                 .union(PassSet::NAMED_OBJECTS)
+                .union(PassSet::TABLE_LITERALS)
         );
         assert_eq!(
             shared.passes,
@@ -9028,10 +9071,15 @@ mod tests {
         );
         assert_eq!(stack_slots, with_argument_slots(called));
         assert_eq!(
-            current().passes,
+            named.passes,
             stack_slots.passes.union(PassSet::NAMED_OBJECTS)
         );
-        assert_eq!(current(), with_named_objects(stack_slots));
+        assert_eq!(named, with_named_objects(stack_slots));
+        assert_eq!(
+            current().passes,
+            named.passes.union(PassSet::TABLE_LITERALS)
+        );
+        assert_eq!(current(), with_table_literals(named));
         let narrow = before_call_widths();
         assert_eq!(current().id, narrow.id | CALL_WIDTHS_PROFILE_OFFSET);
         assert_eq!(current().passes, narrow.passes.union(PassSet::CALL_WIDTHS));
@@ -9395,7 +9443,7 @@ mod tests {
         );
         assert_eq!(
             for_graph(current(), &graph),
-            with_slot_layers(for_graph(before_byte_runs(), &graph))
+            with_table_literals(with_slot_layers(for_graph(before_byte_runs(), &graph)))
         );
         graph.arm_mode = Some(crate::arm32::ArmMode::Arm);
         assert_eq!(for_graph(row, &graph), native());

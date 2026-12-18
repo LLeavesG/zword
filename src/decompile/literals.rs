@@ -23,9 +23,11 @@
 //! (which do not record these answers) are the same either way.
 //!
 //! The work is bounded per function: at most [`MAX_CONSTANTS`] constants
-//! are looked up and at most [`MAX_BYTES`] section bytes read.
+//! are looked up before `PassSet::TABLE_LITERALS` (or
+//! [`MAX_TABLE_CONSTANTS`] unique addresses after it) and at most
+//! [`MAX_BYTES`] section bytes read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::by_value::ByValue;
 use super::calls::CalleeSource;
@@ -33,8 +35,12 @@ use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId};
 use super::id_hash::{IdMap, IdSet};
 use crate::ir::BinaryOp;
 
-/// Distinct constants looked up per function.
+/// Distinct constants looked up per function before `PassSet::TABLE_LITERALS`.
 pub const MAX_CONSTANTS: usize = 128;
+/// Distinct constant addresses looked up per function under `PassSet::TABLE_LITERALS`.
+pub const MAX_TABLE_CONSTANTS: usize = 4096;
+/// Unique string-section probes per function under `PassSet::TABLE_LITERALS`.
+const MAX_STRING_PROBES: usize = 1024;
 /// Section bytes read per function.
 pub const MAX_BYTES: usize = 128 * 1024;
 /// Bytes searched for the end of one string.
@@ -431,6 +437,24 @@ pub fn resolve_with(
     resolve_hooked(function, callees, function_starts, None)
 }
 
+/// As `resolve_with`, selecting whether `PassSet::TABLE_LITERALS` is active.
+pub(crate) fn resolve_with_table(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    function_starts: bool,
+    table_literals: bool,
+) -> Constants {
+    resolve_layered(
+        function,
+        callees,
+        function_starts,
+        None,
+        false,
+        false,
+        table_literals,
+    )
+}
+
 /// As `resolve_with`; a constant of an address no data object starts at
 /// or contains, and that no function start names, is then offered to
 /// `hook`.
@@ -440,11 +464,21 @@ pub(crate) fn resolve_hooked(
     function_starts: bool,
     hook: Option<Hook<'_>>,
 ) -> Constants {
-    resolve_layered(function, callees, function_starts, hook, false, false)
+    resolve_layered(
+        function,
+        callees,
+        function_starts,
+        hook,
+        false,
+        false,
+        false,
+    )
 }
 
 /// As `resolve_hooked`; with `import_slots` (the use-types layer) the loads
-/// of import pointer slots are named too (`Constants::slot_value`).
+/// of import pointer slots are named too (`Constants::slot_value`), and
+/// with `table_literals` (`TABLE_LITERALS`) lookups are cached by unique
+/// address and raw byte scans are decoupled from table lookups.
 pub(crate) fn resolve_layered(
     function: &Function,
     callees: &dyn CalleeSource,
@@ -452,6 +486,7 @@ pub(crate) fn resolve_layered(
     hook: Option<Hook<'_>>,
     import_slots: bool,
     code_addresses: bool,
+    table_literals: bool,
 ) -> Constants {
     let mut out = Constants::default();
     let Some(source) = callees.constant_literals() else {
@@ -478,6 +513,12 @@ pub(crate) fn resolve_layered(
     }
     let users = users(function);
     let reserved = Reserved::new(function);
+    let mut unique_addresses: HashSet<u64> = HashSet::new();
+    let mut string_cache: HashMap<u64, Option<Literal>> = HashMap::new();
+    let mut data_cache: HashMap<u64, Option<(u64, String)>> = HashMap::new();
+    let mut func_cache: HashMap<u64, Option<(String, bool, FunctionValue)>> = HashMap::new();
+    let mut string_probes: usize = 0;
+    let mut string_limited = false;
     for id in candidates {
         let Some(address) = candidate(function, id) else {
             continue;
@@ -486,37 +527,75 @@ pub(crate) fn resolve_layered(
         if uses.other {
             continue;
         }
-        if out.stats.examined as usize >= MAX_CONSTANTS
-            || out.stats.bytes_read as usize >= MAX_BYTES
-        {
-            out.stats.limited = true;
-            break;
+        if table_literals {
+            if !unique_addresses.contains(&address) {
+                if unique_addresses.len() >= MAX_TABLE_CONSTANTS {
+                    out.stats.limited = true;
+                    break;
+                }
+                unique_addresses.insert(address);
+                out.stats.examined += 1;
+            }
+        } else {
+            if out.stats.examined as usize >= MAX_CONSTANTS
+                || out.stats.bytes_read as usize >= MAX_BYTES
+            {
+                out.stats.limited = true;
+                break;
+            }
+            out.stats.examined += 1;
         }
-        out.stats.examined += 1;
         let bits = function.value(id).bits;
         let string = (!uses.address && !uses.offset && !uses.compare)
             .then(|| {
-                // A short read first: most strings end within it.
-                let mut read = |max: usize| {
-                    let max = max.min(MAX_BYTES - out.stats.bytes_read as usize);
-                    let window = if function_starts {
-                        source.layer_string_window(address, max)?
-                    } else {
-                        source.string_window(address, max)?
+                if table_literals {
+                    if let Some(cached) = string_cache.get(&address) {
+                        return cached.clone();
+                    }
+                    if string_limited {
+                        return None;
+                    }
+                    if string_probes >= MAX_STRING_PROBES
+                        || out.stats.bytes_read as usize >= MAX_BYTES
+                    {
+                        string_limited = true;
+                        out.stats.limited = true;
+                        return None;
+                    }
+                    string_probes += 1;
+                }
+                let literal = (|| {
+                    // A short read first: most strings end within it.
+                    let mut read = |max: usize| {
+                        let max = max.min(MAX_BYTES.saturating_sub(out.stats.bytes_read as usize));
+                        if table_literals && max == 0 {
+                            string_limited = true;
+                            out.stats.limited = true;
+                            return None;
+                        }
+                        let window = if function_starts {
+                            source.layer_string_window(address, max)?
+                        } else {
+                            source.string_window(address, max)?
+                        };
+                        out.stats.bytes_read += window.bytes.len() as u32 + 1;
+                        Some(window)
                     };
-                    out.stats.bytes_read += window.bytes.len() as u32 + 1;
-                    Some(window)
-                };
-                let window = read(FIRST_READ_BYTES)?;
-                let ended = window.bytes.len() < FIRST_READ_BYTES
-                    || (!window.wide && window.bytes.contains(&0));
-                if let Some(literal) = string_literal(&window, address) {
-                    return Some(literal);
+                    let window = read(FIRST_READ_BYTES)?;
+                    let ended = window.bytes.len() < FIRST_READ_BYTES
+                        || (!window.wide && window.bytes.contains(&0));
+                    if let Some(literal) = string_literal(&window, address) {
+                        return Some(literal);
+                    }
+                    if ended {
+                        return None;
+                    }
+                    string_literal(&read(MAX_STRING_BYTES.saturating_add(2))?, address)
+                })();
+                if table_literals && !string_limited {
+                    string_cache.insert(address, literal.clone());
                 }
-                if ended {
-                    return None;
-                }
-                string_literal(&read(MAX_STRING_BYTES.saturating_add(2))?, address)
+                literal
             })
             .flatten();
         if let Some(literal) = string {
@@ -541,19 +620,51 @@ pub(crate) fn resolve_layered(
             );
             continue;
         }
-        let Some((start, name)) = source.data_symbol(address) else {
-            if function_starts
-                && !uses.address
-                && !uses.offset
-                && let Some(shown) = function_name(
-                    callees,
-                    address,
-                    bits,
-                    uses.value,
-                    &reserved,
-                    code_addresses.then_some(source),
-                )
-            {
+        let data = if table_literals {
+            data_cache
+                .entry(address)
+                .or_insert_with(|| source.data_symbol(address))
+                .clone()
+        } else {
+            source.data_symbol(address)
+        };
+        let Some((start, name)) = data else {
+            let fn_shown = if function_starts && !uses.address && !uses.offset {
+                if table_literals {
+                    let entry = func_cache.entry(address).or_insert_with(|| {
+                        let (name, inferred) = callees.function_start(address)?;
+                        let symbol = if code_addresses {
+                            source.function_value(address)
+                        } else {
+                            FunctionValue::Exact
+                        };
+                        Some((name, inferred, symbol))
+                    });
+                    entry.as_ref().map(|(name, inferred, symbol)| {
+                        format_function_name(
+                            address,
+                            name,
+                            *inferred,
+                            code_addresses.then_some(*symbol),
+                            bits,
+                            uses.value,
+                            &reserved,
+                        )
+                    })
+                } else {
+                    function_name(
+                        callees,
+                        address,
+                        bits,
+                        uses.value,
+                        &reserved,
+                        code_addresses.then_some(source),
+                    )
+                }
+            } else {
+                None
+            };
+            if let Some(shown) = fn_shown {
                 out.stats.names += 1;
                 out.shown.insert(id, shown);
             } else if let Some(hook) = hook
@@ -610,16 +721,31 @@ fn function_name(
     symbols: Option<&dyn LiteralSource>,
 ) -> Option<Shown> {
     let (name, inferred) = callees.function_start(address)?;
+    let symbol = symbols.map(|s| s.function_value(address));
+    Some(format_function_name(
+        address, &name, inferred, symbol, bits, value, reserved,
+    ))
+}
+
+fn format_function_name(
+    address: u64,
+    name: &str,
+    inferred: bool,
+    symbol: Option<FunctionValue>,
+    bits: u16,
+    value: bool,
+    reserved: &Reserved<'_>,
+) -> Shown {
     let generated = format!("sub_{address:x}");
-    let usable = identifier(&name) && !reserved.contains(&name);
-    if let Some(symbol) = symbols.map(|s| s.function_value(address))
+    let usable = identifier(name) && !reserved.contains(name);
+    if let Some(symbol) = symbol
         && !inferred
         && (!usable || symbol != FunctionValue::Exact)
     {
         // Use the display spelling for the annotation only. In particular,
         // a section-defined data symbol must not infer a code pointer.
-        let label = super::callees::c_identifier(&name);
-        return Some(Shown {
+        let label = super::callees::c_identifier(name);
+        return Shown {
             text: format!("(uint{bits}_t){address:#x}"),
             shape: if symbol == FunctionValue::Data {
                 Shape::Name
@@ -628,9 +754,13 @@ fn function_name(
             },
             address,
             comment: format!(" /* {label} */"),
-        });
+        };
     }
-    let name = if usable { name } else { generated.clone() };
+    let name = if usable {
+        name.to_owned()
+    } else {
+        generated.clone()
+    };
     let text = if value {
         format!("(uint{bits}_t){name}")
     } else {
@@ -641,12 +771,12 @@ fn function_name(
         (false, true) => String::new(),
         (false, false) => format!(" /* {address:#x} */"),
     };
-    Some(Shown {
+    Shown {
         text,
         shape: Shape::Name,
         address,
         comment,
-    })
+    }
 }
 
 /// The address a value stands for when it is an integer constant that can

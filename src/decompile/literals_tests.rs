@@ -940,3 +940,272 @@ fn a_byte_table_a_symbol_names_is_indexed() {
     assert!(after.contains("_Py_ctype_table["), "{after}");
     assert!(!after.contains("&_Py_ctype_table"), "{after}");
 }
+
+#[test]
+fn table_literals_resolves_over_200_distinct_cfstrs_and_keeps_archived_parity() {
+    struct CfTableImage {
+        cfstrs: Vec<(u64, Vec<u8>)>,
+    }
+    impl CalleeSource for CfTableImage {
+        fn name(&self, address: u64) -> Option<String> {
+            (address == 0x9000).then(|| "consume".to_owned())
+        }
+        fn constant_literals(&self) -> Option<&dyn LiteralSource> {
+            Some(self)
+        }
+        fn address_name(&self, address: u64) -> Option<crate::decompile::names::AddressName> {
+            self.cfstrs
+                .iter()
+                .find(|(at, _)| *at == address)
+                .map(|(_, bytes)| crate::decompile::names::AddressName::CfString(bytes.clone()))
+        }
+    }
+    impl LiteralSource for CfTableImage {
+        fn string_window(&self, _address: u64, _max: usize) -> Option<StringWindow> {
+            None
+        }
+        fn data_symbol(&self, _address: u64) -> Option<(u64, String)> {
+            None
+        }
+    }
+
+    let count = 210usize;
+    let mut cfstrs = Vec::with_capacity(count);
+    let mut code: Vec<(String, &'static str)> = Vec::with_capacity(count * 2 + 1);
+    let mut pc = 0x1000u64;
+    for i in 0..count {
+        let target = 0x20000 + (i as u64) * 0x20;
+        cfstrs.push((target, format!("key_{i}").into_bytes()));
+        let disp = (target as i64 - (pc as i64 + 7)) as i32;
+        let mut lea = String::from("488d3d");
+        for b in disp.to_le_bytes() {
+            lea.push_str(&format!("{b:02x}"));
+        }
+        code.push((lea, "next"));
+        pc += 7;
+        let rel = (0x9000i64 - (pc as i64 + 5)) as i32;
+        let mut call = String::from("e8");
+        for b in rel.to_le_bytes() {
+            call.push_str(&format!("{b:02x}"));
+        }
+        code.push((call, "call"));
+        pc += 5;
+    }
+    code.push(("c3".to_owned(), "return"));
+    let refs: Vec<(&str, &str)> = code.iter().map(|(b, f)| (b.as_str(), *f)).collect();
+    let mut g = graph("macho", "x86_64", 0x1000, &refs);
+    g.limits.max_instructions = 1024;
+    let image = CfTableImage { cfstrs };
+
+    let before = pipeline::run_with(
+        &g,
+        &Context::for_profile(profile::before_table_literals()),
+        &image,
+    );
+    let before_text = text(&before);
+    assert!(before_text.contains("CFSTR(\"key_0\")"), "{before_text}");
+    assert!(!before_text.contains("CFSTR(\"key_200\")"), "{before_text}");
+    assert!(
+        before
+            .emitted
+            .as_ref()
+            .unwrap()
+            .calls
+            .constants
+            .stats
+            .limited
+    );
+
+    let after = run(&g, &image);
+    let after_text = text(&after);
+    for i in 0..count {
+        assert!(
+            after_text.contains(&format!("CFSTR(\"key_{i}\")")),
+            "missing CFSTR(\"key_{i}\") in:\n{after_text}"
+        );
+    }
+    assert!(
+        !after
+            .emitted
+            .as_ref()
+            .unwrap()
+            .calls
+            .constants
+            .stats
+            .limited
+    );
+}
+
+#[test]
+fn table_literals_caches_lookups_and_decouples_byte_scan_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingImage {
+        sections: Vec<Section>,
+        cfstrs: Vec<(u64, Vec<u8>)>,
+        data: Vec<(u64, u64, &'static str)>,
+        string_calls: AtomicUsize,
+        data_calls: AtomicUsize,
+        func_calls: AtomicUsize,
+        addr_name_calls: AtomicUsize,
+    }
+    impl CalleeSource for CountingImage {
+        fn name(&self, address: u64) -> Option<String> {
+            (address == 0x9000).then(|| "consume".to_owned())
+        }
+        fn function_start(&self, address: u64) -> Option<(String, bool)> {
+            self.func_calls.fetch_add(1, Ordering::Relaxed);
+            (address == 0x9500).then(|| ("helper_fn".to_owned(), false))
+        }
+        fn constant_literals(&self) -> Option<&dyn LiteralSource> {
+            Some(self)
+        }
+        fn address_name(&self, address: u64) -> Option<crate::decompile::names::AddressName> {
+            self.addr_name_calls.fetch_add(1, Ordering::Relaxed);
+            self.cfstrs
+                .iter()
+                .find(|(at, _)| *at == address)
+                .map(|(_, bytes)| crate::decompile::names::AddressName::CfString(bytes.clone()))
+        }
+    }
+    impl LiteralSource for CountingImage {
+        fn string_window(&self, address: u64, max: usize) -> Option<StringWindow> {
+            self.string_calls.fetch_add(1, Ordering::Relaxed);
+            let section = self.sections.iter().find(|section| {
+                (section.start..section.start + section.bytes.len() as u64).contains(&address)
+            })?;
+            let at = (address - section.start) as usize;
+            Some(StringWindow {
+                bytes: section.bytes[at..section.bytes.len().min(at + max)].to_vec(),
+                previous: at.checked_sub(1).map(|before| section.bytes[before]),
+                pure: section.pure,
+                wide: false,
+            })
+        }
+        fn data_symbol(&self, address: u64) -> Option<(u64, String)> {
+            self.data_calls.fetch_add(1, Ordering::Relaxed);
+            self.data
+                .iter()
+                .find(|&&(start, size, _)| {
+                    address == start || (start < address && address < start + size)
+                })
+                .map(|&(start, _, name)| (start, name.to_owned()))
+        }
+    }
+
+    // 1) Duplicate addresses only look up each unique u64 once.
+    let mut code: Vec<(String, &'static str)> = Vec::new();
+    let mut pc = 0x1000u64;
+    let push_lea_call = |code: &mut Vec<(String, &'static str)>, pc: &mut u64, target: u64| {
+        let disp = (target as i64 - (*pc as i64 + 7)) as i32;
+        let mut lea = String::from("488d3d");
+        for b in disp.to_le_bytes() {
+            lea.push_str(&format!("{b:02x}"));
+        }
+        code.push((lea, "next"));
+        *pc += 7;
+        let rel = (0x9000i64 - (*pc as i64 + 5)) as i32;
+        let mut call = String::from("e8");
+        for b in rel.to_le_bytes() {
+            call.push_str(&format!("{b:02x}"));
+        }
+        code.push((call, "call"));
+        *pc += 5;
+    };
+    for _ in 0..8 {
+        push_lea_call(&mut code, &mut pc, 0x20000);
+        push_lea_call(&mut code, &mut pc, 0x30000);
+        push_lea_call(&mut code, &mut pc, 0x40000);
+        push_lea_call(&mut code, &mut pc, 0x9500);
+    }
+    code.push(("c3".to_owned(), "return"));
+    let refs: Vec<(&str, &str)> = code.iter().map(|(b, f)| (b.as_str(), *f)).collect();
+    let mut g_dup = graph("macho", "x86_64", 0x1000, &refs);
+    g_dup.limits.max_instructions = 512;
+    let image_dup = CountingImage {
+        sections: vec![Section {
+            start: 0x20000,
+            bytes: b"dup_cstr\0".to_vec(),
+            pure: true,
+        }],
+        cfstrs: vec![(0x30000, b"dup_cfstr".to_vec())],
+        data: vec![(0x40000, 8, "g_dup_sym")],
+        string_calls: AtomicUsize::new(0),
+        data_calls: AtomicUsize::new(0),
+        func_calls: AtomicUsize::new(0),
+        addr_name_calls: AtomicUsize::new(0),
+    };
+    let out_dup = run(&g_dup, &image_dup);
+    assert_eq!(
+        out_dup
+            .emitted
+            .as_ref()
+            .unwrap()
+            .calls
+            .constants
+            .stats
+            .examined,
+        4
+    );
+    assert_eq!(image_dup.string_calls.load(Ordering::Relaxed), 4);
+    assert_eq!(image_dup.data_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(image_dup.func_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(image_dup.addr_name_calls.load(Ordering::Relaxed), 1);
+
+    // 2) Exhausting MAX_BYTES stops new string_window scans, but CFSTR & data_symbol still resolve.
+    let mut long_sections = Vec::new();
+    let mut code2: Vec<(String, &'static str)> = Vec::new();
+    let mut pc2 = 0x1000u64;
+    for i in 0..40u64 {
+        let addr = 0x50000 + i * 0x2000;
+        let mut bytes = vec![b'a'; 4096];
+        bytes.push(0);
+        long_sections.push(Section {
+            start: addr,
+            bytes,
+            pure: true,
+        });
+        push_lea_call(&mut code2, &mut pc2, addr);
+    }
+    push_lea_call(&mut code2, &mut pc2, 0x30000);
+    push_lea_call(&mut code2, &mut pc2, 0x40000);
+    code2.push(("c3".to_owned(), "return"));
+    let refs2: Vec<(&str, &str)> = code2.iter().map(|(b, f)| (b.as_str(), *f)).collect();
+    let mut g_bytes = graph("macho", "x86_64", 0x1000, &refs2);
+    g_bytes.limits.max_instructions = 512;
+    let image_bytes = CountingImage {
+        sections: long_sections,
+        cfstrs: vec![(0x30000, b"after_limit_cfstr".to_vec())],
+        data: vec![(0x40000, 8, "after_limit_sym")],
+        string_calls: AtomicUsize::new(0),
+        data_calls: AtomicUsize::new(0),
+        func_calls: AtomicUsize::new(0),
+        addr_name_calls: AtomicUsize::new(0),
+    };
+    let before_bytes = pipeline::run_with(
+        &g_bytes,
+        &Context::for_profile(profile::before_table_literals()),
+        &image_bytes,
+    );
+    let before_txt = text(&before_bytes);
+    assert!(!before_txt.contains("after_limit_cfstr"), "{before_txt}");
+    assert!(!before_txt.contains("after_limit_sym"), "{before_txt}");
+
+    let after_bytes = run(&g_bytes, &image_bytes);
+    let after_txt = text(&after_bytes);
+    assert!(
+        after_bytes
+            .emitted
+            .as_ref()
+            .unwrap()
+            .calls
+            .constants
+            .stats
+            .limited
+    );
+    assert!(
+        after_txt.contains("CFSTR(\"after_limit_cfstr\")"),
+        "{after_txt}"
+    );
+    assert!(after_txt.contains("&after_limit_sym"), "{after_txt}");
+}

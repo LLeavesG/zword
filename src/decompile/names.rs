@@ -36,8 +36,10 @@
 //! is inferred from its uses, as for every constant literal (basis
 //! `assumed`). An inferred function start says so in its comment.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
+use super::by_value::ByValue;
 use super::calls::{ArgPlace, CallTable, Callee, CalleeSource, Source};
 use super::hir::{Function, ValueId};
 use super::literals::{Reserved, Shape, Shown, StringWindow, Uses};
@@ -262,9 +264,35 @@ pub(crate) fn resolve(
     let callee_types = profile
         .has_callee_types()
         .then(|| super::profile::without_callee_types(profile));
+    let table_literals = profile.has_table_literals();
+    // Pre-index call arguments by ValueId so short_string stays O(1) per
+    // candidate even when functions have thousands of constants and calls.
+    let mut call_args: ByValue<(u32, u32)> = ByValue::default();
+    for (call_index, call) in table.calls.iter().enumerate() {
+        for (arg_index, arg) in call.args.iter().enumerate() {
+            call_args.push(arg.value, (call_index as u32, arg_index as u32));
+        }
+    }
+    call_args.settle();
+    let address_name_cache: RefCell<HashMap<u64, Option<AddressName>>> =
+        RefCell::new(HashMap::new());
+    let short_string_cache: RefCell<HashMap<u64, Option<String>>> = RefCell::new(HashMap::new());
+    let lookup_address_name = |address: u64| -> Option<AddressName> {
+        if !table_literals {
+            return callees.address_name(address);
+        }
+        if let Some(cached) = address_name_cache.borrow().get(&address) {
+            return cached.clone();
+        }
+        let found = callees.address_name(address);
+        address_name_cache
+            .borrow_mut()
+            .insert(address, found.clone());
+        found
+    };
     // Data the text only reads or writes through: named where it does so
     // (`Constants::place`), and left a constant for every other rule.
-    let places = std::cell::RefCell::new(super::id_hash::IdMap::default());
+    let places = RefCell::new(super::id_hash::IdMap::default());
     let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &Reserved<'_>| {
         if uses.other || uses.offset || !computed(function, ir, id, address) {
             return None;
@@ -273,7 +301,7 @@ pub(crate) fn resolve(
             if !uses.argument
                 && !uses.value
                 && !uses.compare
-                && callees.address_name(address) == Some(AddressName::Data)
+                && lookup_address_name(address) == Some(AddressName::Data)
             {
                 places.borrow_mut().insert(
                     id,
@@ -291,12 +319,15 @@ pub(crate) fn resolve(
             function,
             callees,
             table,
+            &call_args,
             callee_types,
             id,
             address,
             bits,
             uses,
             reserved,
+            &lookup_address_name,
+            table_literals.then_some(&short_string_cache),
         )
     };
     // The use-types layer: loads of pointer slots the loader binds to an
@@ -308,6 +339,7 @@ pub(crate) fn resolve(
         Some(&hook),
         profile.has_use_types(),
         profile.has_code_addresses(),
+        table_literals,
     );
     constants.set_places(places.take());
     constants
@@ -366,16 +398,20 @@ fn decode_hex(text: &str) -> Option<Vec<u8>> {
 
 /// The rendering of one constant no constant-literal rule printed.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn shown(
     function: &Function,
     callees: &dyn CalleeSource,
     table: &CallTable,
+    call_args: &ByValue<(u32, u32)>,
     callee_types: Option<&'static super::profile::SemanticProfile>,
     id: ValueId,
     address: u64,
     bits: u16,
     uses: Uses,
     reserved: &Reserved<'_>,
+    lookup_address_name: &dyn Fn(u64) -> Option<AddressName>,
+    short_string_cache: Option<&RefCell<HashMap<u64, Option<String>>>>,
 ) -> Option<Shown> {
     let as_value = uses.value || uses.compare;
     let cast = |text: String| {
@@ -387,7 +423,16 @@ fn shown(
     };
     if uses.argument
         && !as_value
-        && let Some(text) = short_string(function, callees, table, callee_types, id, address)
+        && let Some(text) = short_string(
+            function,
+            callees,
+            table,
+            call_args,
+            callee_types,
+            id,
+            address,
+            short_string_cache,
+        )
     {
         return Some(Shown {
             text,
@@ -396,7 +441,7 @@ fn shown(
             comment: format!(" /* {address:#x} */"),
         });
     }
-    match callees.address_name(address)? {
+    match lookup_address_name(address)? {
         AddressName::ImportThunk(name) => {
             if !super::literals::identifier(&name)
                 || super::literals::generated_name(&name)
@@ -451,55 +496,72 @@ fn shown(
 /// The literal of a string of fewer than two characters at `address` that
 /// every call the constant is passed to takes as a `char *` its prototype
 /// (or its own text, the callee-types layer) declares.
+#[allow(clippy::too_many_arguments)]
 fn short_string(
     function: &Function,
     callees: &dyn CalleeSource,
     table: &CallTable,
+    call_args: &ByValue<(u32, u32)>,
     callee_types: Option<&'static super::profile::SemanticProfile>,
     id: ValueId,
     address: u64,
+    short_string_cache: Option<&RefCell<HashMap<u64, Option<String>>>>,
 ) -> Option<String> {
-    let mut passed = false;
-    for call in &table.calls {
-        for (index, arg) in call.args.iter().enumerate() {
-            if arg.value != id {
-                continue;
-            }
-            if !char_pointer_parameter(function, callees, call, callee_types, index, arg.place) {
-                return None;
-            }
-            passed = true;
+    let args = call_args.of(id);
+    if args.is_empty() {
+        return None;
+    }
+    for &(call_index, arg_index) in args {
+        let call = &table.calls[call_index as usize];
+        let arg = &call.args[arg_index as usize];
+        if !char_pointer_parameter(
+            function,
+            callees,
+            call,
+            callee_types,
+            arg_index as usize,
+            arg.place,
+        ) {
+            return None;
         }
     }
-    if !passed {
-        return None;
+    if let Some(cache) = short_string_cache
+        && let Some(cached) = cache.borrow().get(&address)
+    {
+        return cached.clone();
     }
-    let source = callees.constant_literals()?;
-    let window = source.string_window(address, SHORT_STRING_BYTES)?;
-    if window.pure || window.wide || !window.previous.is_none_or(text_byte) {
-        // A string section of strings only, and UTF-16, are the
-        // constant-literal rules' own. After a NUL or text (the tail a
-        // linker shares of a longer string, `"..."` then `"."`), the
-        // bytes are a string's.
-        return None;
+    let found = (|| {
+        let source = callees.constant_literals()?;
+        let window = source.string_window(address, SHORT_STRING_BYTES)?;
+        if window.pure || window.wide || !window.previous.is_none_or(text_byte) {
+            // A string section of strings only, and UTF-16, are the
+            // constant-literal rules' own. After a NUL or text (the tail a
+            // linker shares of a longer string, `"..."` then `"."`), the
+            // bytes are a string's.
+            return None;
+        }
+        let text = match window.bytes.as_slice() {
+            [0, ..] => Vec::new(),
+            [c, 0] if (0x20..0x7f).contains(c) => vec![*c],
+            _ => return None,
+        };
+        let mut bytes = text;
+        bytes.push(0);
+        super::literals::string_literal(
+            &StringWindow {
+                bytes,
+                previous: Some(0),
+                pure: true,
+                wide: false,
+            },
+            address,
+        )
+        .map(|literal| literal.text)
+    })();
+    if let Some(cache) = short_string_cache {
+        cache.borrow_mut().insert(address, found.clone());
     }
-    let text = match window.bytes.as_slice() {
-        [0, ..] => Vec::new(),
-        [c, 0] if (0x20..0x7f).contains(c) => vec![*c],
-        _ => return None,
-    };
-    let mut bytes = text;
-    bytes.push(0);
-    super::literals::string_literal(
-        &StringWindow {
-            bytes,
-            previous: Some(0),
-            pure: true,
-            wide: false,
-        },
-        address,
-    )
-    .map(|literal| literal.text)
+    found
 }
 
 /// A NUL, or a byte of text: printable ASCII, tab, line feed or return.

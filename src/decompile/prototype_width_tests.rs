@@ -44,7 +44,10 @@ fn compare(bytes: &[u8], name: &'static str) -> (String, Output) {
     let current = run(profile::current());
     assert_eq!(
         current.profile.id ^ new.profile.id,
-        (1 << 115) | profile::X64_LOCAL_TYPE_OFFSETS | profile::CALL_POINTERS_PROFILE_OFFSET
+        (1 << 115)
+            | (1 << 117)
+            | profile::X64_LOCAL_TYPE_OFFSETS
+            | profile::CALL_POINTERS_PROFILE_OFFSET
     );
     assert_eq!(current.decompilation.text(), new.decompilation.text());
     (old.decompilation.text(), new)

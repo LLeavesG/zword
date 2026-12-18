@@ -2512,7 +2512,12 @@ fn typed_text(
                 profile.has_readable_structure(),
             )
         } else {
-            super::literals::resolve_with(function, callees, profile.has_readable_structure())
+            super::literals::resolve_with_table(
+                function,
+                callees,
+                profile.has_readable_structure(),
+                profile.has_table_literals(),
+            )
         };
     }
     // The callee-types layer reads each callee of the image
