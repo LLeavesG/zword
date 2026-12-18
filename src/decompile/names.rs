@@ -137,6 +137,11 @@ impl AddressBook {
             .is_some_and(|index| address < self.data[index].1)
     }
 
+    /// Bytes of a verified `__cfstring` constant at `address`, if known.
+    pub(super) fn cf_string(&self, address: u64) -> Option<&[u8]> {
+        self.cf_strings.get(&address).map(Vec::as_slice)
+    }
+
     fn scan_landings(&mut self, image: &crate::image::Image) -> bool {
         let architecture = image.info.architecture.as_str();
         let x86 = matches!(architecture, "x86_64" | "x86");
@@ -308,6 +313,7 @@ pub(crate) fn resolve(
         Some(&hook),
         profile.has_use_types(),
         profile.has_code_addresses(),
+        profile.has_objc_stub_arguments(),
     );
     constants.set_places(places.take());
     constants

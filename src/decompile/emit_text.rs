@@ -518,6 +518,7 @@ struct Printer<'a> {
     limited: bool,
     call_site_evidence: bool,
     explicit_call_arguments: bool,
+    objc_stub_arguments: bool,
     precise_noreturn: bool,
     qualified_abi_header: bool,
     /// Printed number of each variable, or zero.
@@ -4222,10 +4223,20 @@ impl Printer<'_> {
             if !args.is_empty() {
                 line.text.push(' ');
             }
-            let text = match (call.hide_arguments, args.is_empty()) {
-                (true, _) => "/* ... argument count unknown */",
-                (false, true) => "/* unknown arguments */",
-                (false, false) => "/* , more arguments unknown */",
+            let hidden =
+                (self.objc_stub_arguments && call.hide_arguments && call.args.len() > args.len())
+                    .then(|| self.format_hidden_stub_args(call, args.len()))
+                    .filter(|hidden| !hidden.is_empty());
+            let owned_text;
+            let text = if let Some(hidden) = hidden {
+                owned_text = format!("/* args: {hidden}, ... argument count unknown */");
+                owned_text.as_str()
+            } else {
+                match (call.hide_arguments, args.is_empty()) {
+                    (true, _) => "/* ... argument count unknown */",
+                    (false, true) => "/* unknown arguments */",
+                    (false, false) => "/* , more arguments unknown */",
+                }
             };
             self.token(line, text, TokenKind::Unknown, site_origin, Basis::Unknown);
         } else if unknown_arguments {
@@ -4234,7 +4245,14 @@ impl Printer<'_> {
             }
             if call.hide_arguments {
                 self.token(line, "...", TokenKind::Unknown, site_origin, Basis::Unknown);
-                line.text.push_str(" /* argument count unknown */");
+                let hidden = (self.objc_stub_arguments && call.args.len() > args.len())
+                    .then(|| self.format_hidden_stub_args(call, args.len()))
+                    .filter(|hidden| !hidden.is_empty());
+                if let Some(hidden) = hidden {
+                    let _ = write!(line.text, " /* args: {hidden}, argument count unknown */");
+                } else {
+                    line.text.push_str(" /* argument count unknown */");
+                }
             } else {
                 self.token(line, "?", TokenKind::Unknown, site_origin, Basis::Unknown);
             }
@@ -4314,6 +4332,43 @@ impl Printer<'_> {
                 super::callees::c_identifier(via)
             );
         }
+    }
+
+    /// Format recovered `x2..x7` / `rdx..r9` arguments for an
+    /// `objc_msgSend$<selector>` stub call inside a comment-safe string.
+    fn format_hidden_stub_args(&mut self, call: &RecoveredCall, displayed_len: usize) -> String {
+        let mut parts = Vec::new();
+        for (offset, arg) in call.args[displayed_len..].iter().enumerate() {
+            let ArgPlace::Register(var) = arg.place else {
+                continue;
+            };
+            let pos = displayed_len + offset;
+            let reg = self.function.var_name(var);
+            let expr = if let Some((_, string, wide)) = call
+                .arg_strings
+                .iter()
+                .find(|(position, ..)| *position as usize == pos)
+                .filter(|_| !self.calls.constants.contains(arg.value))
+            {
+                let mut text = c_string_literal(string);
+                if *wide {
+                    text.insert(0, 'L');
+                }
+                text
+            } else {
+                let mut tmp = self.line(0);
+                self.pointer_ok = Some(arg.value);
+                self.operand(&mut tmp, arg.value, TERNARY + 1);
+                self.pointer_ok = None;
+                let rendered = strip_comments_outside_quotes(&tmp.text);
+                self.recycle(tmp);
+                rendered
+            };
+            if !expr.is_empty() {
+                parts.push(format!("{reg}={expr}"));
+            }
+        }
+        parts.join(", ")
     }
 
     /// `__effect(reg=value, ...)` of an effect intrinsic: with `.reg` for
@@ -8979,6 +9034,50 @@ fn without_integer_cast(text: &str, bits: u16) -> Option<&str> {
     (bare.starts_with('"') || bare.starts_with("L\"") || bare.starts_with('&')).then_some(bare)
 }
 
+/// Strip `/* ... */` comments outside quoted strings and break any residual
+/// `/*` or `*/` outside quotes so nested C comments can never be emitted.
+fn strip_comments_outside_quotes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&text[start..i]);
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            if let Some(rel_end) = text[i + 2..].find("*/") {
+                i += 2 + rel_end + 2;
+                if out.ends_with(' ') && i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+            } else {
+                out.push_str("/ *");
+                i += 2;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            out.push_str("* /");
+            i += 2;
+        } else {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out.trim().replace("*/", "* /").replace("/*", "/ *")
+}
+
 /// The number of leading lines that define types, which the printer records
 /// no run for, each starting with `indent`: `struct stat {` ... `};`,
 /// `typedef struct __sigset_t {` ... `} sigset_t;`, `typedef ... va_list;`.
@@ -9884,6 +9983,7 @@ fn emit_with(
             limited: false,
             call_site_evidence: profile.has_call_site_evidence(),
             explicit_call_arguments: profile.has_explicit_call_arguments(),
+            objc_stub_arguments: profile.has_objc_stub_arguments(),
             precise_noreturn: profile.has_precise_noreturn(),
             qualified_abi_header: profile.has_qualified_abi_header(),
             names: vec![0; tree.vars.len()],

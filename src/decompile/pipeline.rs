@@ -2130,6 +2130,7 @@ fn native_forked(
                     profile.has_floats_and_saves(),
                     profile.has_stack_store_coverage(),
                     profile.has_x64_call_evidence(),
+                    profile.has_objc_stub_arguments(),
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.

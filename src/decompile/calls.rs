@@ -3829,6 +3829,77 @@ fn arguments(
     (args, source)
 }
 
+/// Register arguments of a verified `objc_msgSend$<selector>` stub call
+/// (`PassSet::OBJC_STUB_ARGUMENTS`): skips `x1` / `rsi` (loaded by the stub
+/// itself) without aborting at an `Unknown` gap or leaking caller `_cmd`,
+/// and stops after `x0` / `rdi` for 0-colon selectors. Beyond position 1, only
+/// contiguous `Held::Set` registers are kept so dead entry registers or FP
+/// selectors never fabricate GP arguments.
+fn objc_stub_arguments_for(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    selector: &str,
+    callees: &dyn CalleeSource,
+    calls_at: &BTreeSet<InsnIx>,
+) -> (Vec<RecoveredArg>, Source) {
+    let registers = argument_registers(convention);
+    if registers.is_empty() {
+        return (Vec::new(), Source::Heuristic);
+    }
+    let state: Vec<Option<(&Arg, Held)>> = registers
+        .iter()
+        .map(|root| {
+            let var = register(function, root)?;
+            let arg = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))?;
+            let held = held(function, arg);
+            (held != Held::Unknown).then_some((arg, held))
+        })
+        .collect();
+    let takes_extra = selector.contains(':');
+    let mut extra = Vec::new();
+    if takes_extra {
+        for entry in state.iter().skip(2) {
+            let Some((arg, Held::Set)) = *entry else {
+                break;
+            };
+            let ArgLoc::Register(var) = arg.loc;
+            extra.push(RecoveredArg {
+                place: ArgPlace::Register(var),
+                float: None,
+                value: narrow_argument(function, arg.value, calls_at),
+                confidence: Confidence::Medium,
+            });
+        }
+    }
+    let mut args = Vec::new();
+    if let Some((arg, kind)) = state.first().copied().flatten()
+        && (kind == Held::Set || !extra.is_empty())
+    {
+        let ArgLoc::Register(var) = arg.loc;
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            float: None,
+            value: narrow_argument(function, arg.value, calls_at),
+            confidence: Confidence::Medium,
+        });
+    }
+    args.extend(extra);
+    if args.is_empty()
+        && let Some(mut forwarded) =
+            read_arguments(function, &state, site, convention, callees, calls_at)
+    {
+        // Only the receiver (x0 / rdi) may be forwarded; x1 / rsi is supplied
+        // by the stub itself and must never leak the caller's _cmd.
+        forwarded.truncate(1);
+        return (forwarded, Source::Heuristic);
+    }
+    (args, Source::Heuristic)
+}
+
 /// Read widths for narrow writes, potential overlaps and the extent
 /// of stack arguments a direct callee reads.
 /// Both argument walks use the same evidence for this call.
@@ -4509,6 +4580,7 @@ pub(crate) const SYSV_VECTOR_ARGUMENTS: [&str; 8] = [
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
 ];
 
+#[allow(clippy::too_many_arguments)]
 fn describe(
     function: &Function,
     site: &CallSite,
@@ -4528,6 +4600,7 @@ fn describe(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    objc_stub_arguments: bool,
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -4801,6 +4874,26 @@ fn describe(
     {
         stack.lookup = Some(&lookup);
     }
+    let objc_stub_selector = (objc_stub_arguments
+        && explicit_call_arguments
+        && contract_arg.is_none()
+        && objc_arc.is_none()
+        && matches!(
+            site.convention,
+            Some(CallConvention::Aapcs64 | CallConvention::SysvAmd64)
+        )
+        && kind == CalleeKind::Symbol
+        && prototype.is_none_or(|prototype| prototype.variadic)
+        && name.as_deref().is_some_and(|name| {
+            name.starts_with("objc_msgSend_")
+                && !matches!(
+                    name,
+                    "objc_msgSend_fpret" | "objc_msgSend_fp2ret" | "objc_msgSend_stret"
+                )
+        }))
+    .then(|| address.and_then(|target| callees.objc_selector(target)))
+    .flatten()
+    .filter(|selector| !selector.is_empty());
     let (mut args, mut arity) = if contract_arg.is_some() || objc_arc.is_some() {
         let argument = contract_arg
             .and_then(|root| register(function, root))
@@ -4817,6 +4910,10 @@ fn describe(
                 })
             });
         (argument.into_iter().collect(), Source::Summary)
+    } else if let (Some(selector), Some(convention)) =
+        (objc_stub_selector.as_deref(), site.convention)
+    {
+        objc_stub_arguments_for(function, site, convention, selector, callees, calls_at)
     } else {
         let (mut args, mut arity) = arguments(
             function,
@@ -4890,16 +4987,20 @@ fn describe(
     let hide_arguments = explicit_call_arguments
         && contract_arg.is_none()
         && objc_arc.is_none()
-        && site.convention == Some(CallConvention::Aapcs64)
-        && kind == CalleeKind::Symbol
-        && prototype.is_none_or(|prototype| prototype.variadic)
-        && name.as_deref().is_some_and(|name| {
-            name.starts_with("objc_msgSend_")
-                && !matches!(
-                    name,
-                    "objc_msgSend_fpret" | "objc_msgSend_fp2ret" | "objc_msgSend_stret"
-                )
-        });
+        && if objc_stub_arguments {
+            objc_stub_selector.is_some()
+        } else {
+            site.convention == Some(CallConvention::Aapcs64)
+                && kind == CalleeKind::Symbol
+                && prototype.is_none_or(|prototype| prototype.variadic)
+                && name.as_deref().is_some_and(|name| {
+                    name.starts_with("objc_msgSend_")
+                        && !matches!(
+                            name,
+                            "objc_msgSend_fpret" | "objc_msgSend_fp2ret" | "objc_msgSend_stret"
+                        )
+                })
+        };
     if hide_arguments {
         arity = Source::Heuristic;
         for argument in &mut args {
@@ -4938,8 +5039,14 @@ fn describe(
         arity = Source::Prototype;
         inferred_arity = false;
     }
+    let receiver_reg = if objc_stub_arguments && site.convention == Some(CallConvention::SysvAmd64)
+    {
+        "rdi"
+    } else {
+        "x0"
+    };
     let show_objc_receiver = hide_arguments
-        && register(function, "x0").is_some_and(|receiver| {
+        && register(function, receiver_reg).is_some_and(|receiver| {
             args.first()
                 .is_some_and(|argument| argument.place == ArgPlace::Register(receiver))
         });
@@ -5516,6 +5623,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        false,
     )
 }
 
@@ -5524,6 +5632,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
 /// (`SemanticProfile::carries_registers_through_loads`). `guard_dispatch`:
 /// the profile shows a Control Flow Guard dispatch as a call through its
 /// target (`SemanticProfile::dispatches_guard_targets`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn recover_with_objc_arc(
     function: &Function,
     callees: &dyn CalleeSource,
@@ -5538,6 +5647,7 @@ pub(super) fn recover_with_objc_arc(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    objc_stub_arguments: bool,
 ) -> CallTable {
     let mut table = CallTable::default();
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
@@ -5613,6 +5723,7 @@ pub(super) fn recover_with_objc_arc(
             floats_and_saves,
             cover_stores,
             x64_call_evidence,
+            objc_stub_arguments,
         );
         let index = table.calls.len() as u32;
         match value {

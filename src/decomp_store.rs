@@ -8591,7 +8591,7 @@ mod tests {
         );
         assert_eq!(
             now.id ^ previous.id,
-            (3 << 114) | profile::CALL_POINTERS_PROFILE_OFFSET
+            (7 << 114) | profile::CALL_POINTERS_PROFILE_OFFSET
         );
         assert_eq!(
             source_digest_for_profile(owners.id),
@@ -9070,6 +9070,7 @@ mod tests {
                 | 1 << 112
                 | 1 << 114
                 | 1 << 115
+                | 1 << 116
                 | 1 << 120
                 | 1 << 121
                 | 1 << 122
@@ -9148,8 +9149,8 @@ mod tests {
             &pipeline::Context::for_profile(profile::before_code_addresses()),
         );
         assert_eq!(
-            profile::with_slot_layers(profile::with_tail_jumps(profile::with_arm_operands(
-                profile::with_expressions(old.profile)
+            profile::with_objc_stub_arguments(profile::with_slot_layers(profile::with_tail_jumps(
+                profile::with_arm_operands(profile::with_expressions(old.profile))
             ))),
             pipeline::run(&graph, &pipeline::Context::current()).profile
         );

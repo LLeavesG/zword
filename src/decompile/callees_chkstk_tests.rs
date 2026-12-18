@@ -411,8 +411,8 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     );
     assert_eq!(
         unverified.profile,
-        profile::with_slot_layers(profile::with_tail_jumps(profile::with_arm_operands(
-            profile::with_expressions(previous.profile)
+        profile::with_objc_stub_arguments(profile::with_slot_layers(profile::with_tail_jumps(
+            profile::with_arm_operands(profile::with_expressions(previous.profile))
         )))
     );
     assert_eq!(
