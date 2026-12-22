@@ -265,6 +265,12 @@ impl GraphSideInfo {
                 side.darwin_stack_checks =
                     super::darwin_stack_check::verified_calls(graph, callees);
             }
+            if profile.has_native_cleanups() {
+                side.darwin_stack_checks
+                    .extend(super::darwin_stack_check::verified_plain_calls(
+                        graph, callees,
+                    ));
+            }
             if profile.has_terminal_noreturn_abi() {
                 side.terminal_noreturn_zero_args = terminal_noreturn_zero_args(graph, callees);
             }
@@ -595,7 +601,11 @@ pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSo
         };
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25).
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_graph_demangled(
+            graph,
+            callees,
+            profile.has_native_cleanups(),
+        );
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
@@ -777,7 +787,11 @@ pub fn run_owned_with(
         };
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25).
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(&graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_graph_demangled(
+            &graph,
+            callees,
+            profile.has_native_cleanups(),
+        );
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
@@ -954,7 +968,11 @@ pub(crate) fn run_owned_selected_with_signature(
         };
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25).
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(&graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_graph_demangled(
+            &graph,
+            callees,
+            profile.has_native_cleanups(),
+        );
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
@@ -1001,7 +1019,13 @@ pub(crate) fn run_owned_selected_with_signature(
             .as_ref()
             .map(|fork| fork.callees)
             .filter(|_| exports.is_some())
-            .and_then(|inner| super::elf_plt_exports::ElfPltExports::for_graph(&graph, inner));
+            .and_then(|inner| {
+                super::elf_plt_exports::ElfPltExports::for_graph_demangled(
+                    &graph,
+                    inner,
+                    profile.has_native_cleanups(),
+                )
+            });
         drop(graph);
         let output = match (fork, fork_exports.as_ref()) {
             (Some(fork), Some(named)) => {
@@ -1068,7 +1092,11 @@ pub(crate) fn read_signature(
         }
         // The graph's evidence names the PLT stubs of the image's own
         // exports that it calls (issue #25), as in `run_owned_with`.
-        let exports = super::elf_plt_exports::ElfPltExports::for_graph(&graph, callees);
+        let exports = super::elf_plt_exports::ElfPltExports::for_graph_demangled(
+            &graph,
+            callees,
+            profile.has_native_cleanups(),
+        );
         let callees: &dyn CalleeSource = match &exports {
             Some(exports) => exports,
             None => callees,
@@ -1741,11 +1769,12 @@ fn native_forked(
     calls::assume_aapcs32_vfp(&mut ir, side.as_ref());
     let stack_checks = side
         .as_ref()
-        .filter(|_| profile::has_darwin_stack_check(profile.id))
+        .filter(|_| profile::has_darwin_stack_check(profile.id) || profile.has_native_cleanups())
         .map_or_else(std::collections::BTreeMap::new, |side| {
             side.darwin_stack_checks.clone()
         });
-    let keeps_stack_check_x12 = profile::keeps_darwin_stack_check_x12(profile.id);
+    let keeps_stack_check_x12 =
+        profile::keeps_darwin_stack_check_x12(profile.id) || profile.has_native_cleanups();
     // The floating-point registers whose values the text will show: the
     // Microsoft x64 rows render arguments and returns (row 74), row 83
     // renders only the return values of the System V AMD64 and AAPCS64
@@ -2058,7 +2087,7 @@ fn native_forked(
                 let layer = callees
                     .constant_literals()
                     .filter(|_| profile.has_use_types());
-                let (folded, canary) = match layer {
+                let (folded, mut canary) = match layer {
                     Some(source) if stats.limit.is_none() => (
                         super::sccp::fold_read_only(&mut function, &|address, bits| {
                             source.read_only_value(address, bits)
@@ -2067,6 +2096,9 @@ fn native_forked(
                     ),
                     _ => (0, false),
                 };
+                if profile.has_native_cleanups() && stats.limit.is_none() {
+                    canary |= super::condense_canary::run_aarch64_tls(&mut function);
+                }
                 stats.constants += folded;
                 let rounds = stats.rounds;
                 let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
@@ -2114,7 +2146,7 @@ fn native_forked(
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.
                 function.values.shrink_to_fit();
-                let table = calls::recover_with_objc_arc(
+                let table = calls::recover_with_cleanups(
                     &function,
                     callees,
                     &objc_arc_calls,
@@ -2130,6 +2162,8 @@ fn native_forked(
                     profile.has_floats_and_saves(),
                     profile.has_stack_store_coverage(),
                     profile.has_x64_call_evidence(),
+                    profile.has_objc_stub_arguments(),
+                    profile.has_native_cleanups(),
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
@@ -2512,7 +2546,12 @@ fn typed_text(
                 profile.has_readable_structure(),
             )
         } else {
-            super::literals::resolve_with(function, callees, profile.has_readable_structure())
+            super::literals::resolve_with_table(
+                function,
+                callees,
+                profile.has_readable_structure(),
+                profile.has_table_literals(),
+            )
         };
     }
     // The callee-types layer reads each callee of the image

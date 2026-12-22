@@ -20,7 +20,7 @@ use super::{
     Input, PatchChange, PatchSet, load, read_input_from_file, unsupported, validated_changes,
 };
 use crate::analysis::{self, FunctionGraph};
-use crate::bindiff::detail::{Edit, line_diff};
+use crate::bindiff::line_diff::{Edit, line_diff};
 use crate::image::Image;
 use crate::onecall::{Session, hex};
 

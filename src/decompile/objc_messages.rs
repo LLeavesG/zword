@@ -241,6 +241,14 @@ fn argument(
     x86: &str,
 ) -> Option<ValueId> {
     let named = |var: VarId| root_of(function, var).is_some_and(|root| root == arm || root == x86);
+    if !call.variadic_spill_stores.is_empty()
+        && let Some(value) = call.args.iter().find_map(|arg| match arg.place {
+            ArgPlace::Register(var) if named(var) => Some(arg.value),
+            _ => None,
+        })
+    {
+        return Some(value);
+    }
     site.and_then(|site| {
         site.args.iter().find_map(|arg| {
             let ArgLoc::Register(var) = arg.loc;

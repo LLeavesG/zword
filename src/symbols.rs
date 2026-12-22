@@ -1600,14 +1600,41 @@ fn rust_legacy_component(component: &str) -> Option<String> {
     Some(out)
 }
 
+fn rust_legacy_demangle(body: &str) -> Option<String> {
+    let mut rest = body.strip_prefix('N')?;
+    // CV and reference qualifiers of a member function.
+    rest = rest.trim_start_matches(['r', 'V', 'K', 'R', 'O']);
+    let mut parts: Vec<&str> = Vec::new();
+    loop {
+        if let Some(after) = rest.strip_prefix('E') {
+            rest = after;
+            break;
+        }
+        let (ident, after) = source_name(rest)?;
+        parts.push(ident);
+        rest = after;
+    }
+    let last = *parts.last()?;
+    let is_hash = last.len() == 17
+        && last.starts_with('h')
+        && last[1..].bytes().all(|b| b.is_ascii_hexdigit());
+    if is_hash && parts.len() >= 2 && (rest.is_empty() || rest.starts_with('.')) {
+        let path = parts[..parts.len() - 1]
+            .iter()
+            .map(|part| rust_legacy_component(part))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(path.join("::"));
+    }
+    None
+}
+
 /// Demangle the name of an Itanium C++ or legacy Rust symbol.
 ///
 /// Returns the text and the scheme that produced it:
 /// - `rust_legacy`: a `_ZN..17h<16 hex>E` path with the hash removed.
-/// - `itanium_name_only`: the qualified name of a plain nested or simple
-///   Itanium name. Parameter types are not decoded, and names that use
-///   templates, substitutions, or operators are left alone.
-///
+/// - `itanium`: an Itanium C++ symbol decoded by
+///   [`crate::classes::demangle::itanium_symbol`] (qualified name for entities
+///   and functions, full text for special names).
 /// - `swift`: a Swift symbol decoded by [`crate::demangle_swift`].
 ///
 /// Rust v0 (`_R`) names are not decoded.
@@ -1621,63 +1648,16 @@ pub fn demangle(name: &str) -> Option<(String, &'static str)> {
         };
     }
     let body = name.strip_prefix("_Z")?;
-    let Some(mut rest) = body.strip_prefix('N') else {
-        // An unqualified function or object: one source name. Template
-        // arguments (`I`) or an ABI tag (`B`) after it are not decoded.
-        let (ident, after) = source_name(body)?;
-        if after.starts_with(['I', 'B']) {
-            return None;
-        }
-        return Some((ident.to_owned(), "itanium_name_only"));
+    if let Some(path) = rust_legacy_demangle(body) {
+        return Some((path, "rust_legacy"));
+    }
+    let symbol = crate::classes::demangle::itanium_symbol(name)?;
+    let text = if symbol.special.is_some() {
+        symbol.text
+    } else {
+        symbol.qualified
     };
-    // CV and reference qualifiers of a member function.
-    rest = rest.trim_start_matches(['r', 'V', 'K', 'R', 'O']);
-    let mut parts: Vec<&str> = Vec::new();
-    let mut special = None;
-    loop {
-        if let Some(after) = rest.strip_prefix('E') {
-            rest = after;
-            break;
-        }
-        if let Some((ident, after)) = source_name(rest) {
-            if special.is_some() {
-                return None;
-            }
-            parts.push(ident);
-            rest = after;
-            continue;
-        }
-        // Complete, base, and allocating constructors and destructors.
-        let tag = rest.get(..2)?;
-        special = Some(match tag {
-            "C1" | "C2" | "C3" => false,
-            "D0" | "D1" | "D2" => true,
-            _ => return None,
-        });
-        rest = &rest[2..];
-    }
-    let last = *parts.last()?;
-    let is_hash = last.len() == 17
-        && last.starts_with('h')
-        && last[1..].bytes().all(|b| b.is_ascii_hexdigit());
-    if is_hash
-        && parts.len() >= 2
-        && special.is_none()
-        && (rest.is_empty() || rest.starts_with('.'))
-    {
-        let path = parts[..parts.len() - 1]
-            .iter()
-            .map(|part| rust_legacy_component(part))
-            .collect::<Option<Vec<_>>>()?;
-        return Some((path.join("::"), "rust_legacy"));
-    }
-    let mut text = parts.join("::");
-    match special {
-        Some(false) => text = format!("{text}::{last}"),
-        Some(true) => text = format!("{text}::~{last}"),
-        None => {}
-    }
-    Some((text, "itanium_name_only"))
+    Some((text, "itanium"))
 }
 
 #[cfg(test)]
@@ -2344,35 +2324,51 @@ mod tests {
         // Itanium C++ ABI 5.1.2: nested-name is N <prefix> <unqualified-name> E.
         assert_eq!(
             demangle("_ZN3foo3barE"),
-            Some(("foo::bar".to_owned(), "itanium_name_only"))
+            Some(("foo::bar".to_owned(), "itanium"))
         );
         assert_eq!(
             demangle("_ZN3foo3barEv"),
-            Some(("foo::bar".to_owned(), "itanium_name_only"))
+            Some(("foo::bar".to_owned(), "itanium"))
         );
         assert_eq!(
             demangle("_ZNK3foo3barEv"),
-            Some(("foo::bar".to_owned(), "itanium_name_only"))
+            Some(("foo::bar".to_owned(), "itanium"))
         );
-        assert_eq!(
-            demangle("_Z3bazi"),
-            Some(("baz".to_owned(), "itanium_name_only"))
-        );
+        assert_eq!(demangle("_Z3bazi"), Some(("baz".to_owned(), "itanium")));
         // C1 is the complete object constructor, D1 the complete destructor.
         assert_eq!(
             demangle("_ZN3FooC1Ev"),
-            Some(("Foo::Foo".to_owned(), "itanium_name_only"))
+            Some(("Foo::Foo".to_owned(), "itanium"))
         );
         assert_eq!(
             demangle("_ZN3FooD1Ev"),
-            Some(("Foo::~Foo".to_owned(), "itanium_name_only"))
+            Some(("Foo::~Foo".to_owned(), "itanium"))
         );
-        // Not decoded: C names, substitutions, templates, operators, Rust v0.
+        // Substitutions, templates, operators, internal linkage, and special names.
+        assert_eq!(
+            demangle("_ZSt4cout"),
+            Some(("std::cout".to_owned(), "itanium"))
+        );
+        assert_eq!(
+            demangle("_ZN3fooIiE3barEv"),
+            Some(("foo<int>::bar".to_owned(), "itanium"))
+        );
+        assert_eq!(
+            demangle("_ZN3fooplERKS_"),
+            Some(("foo::operator+".to_owned(), "itanium"))
+        );
+        assert_eq!(
+            demangle("_ZL12sUpdaterName"),
+            Some(("sUpdaterName".to_owned(), "itanium"))
+        );
+        assert_eq!(
+            demangle("_ZTV6Widget"),
+            Some(("vtable for Widget".to_owned(), "itanium"))
+        );
+        // Not decoded: C names, Rust v0, Mach-O double-underscore prefix without stripping, malformed.
         for name in [
             "main",
-            "_ZSt4cout",
-            "_ZN3fooIiE3barEv",
-            "_ZN3fooplERKS_",
+            "__ZN3foo3barE",
             "_RNvCs1234_7mycrate3foo",
             "_ZN",
             "_ZN3fo",
@@ -2451,7 +2447,7 @@ mod tests {
         assert_eq!((weak.kind, weak.binding), ("object", "weak"));
         assert_eq!(weak.section.as_deref(), Some(".rodata"));
         assert_eq!(weak.demangled.as_deref(), Some("foo::bar"));
-        assert_eq!(weak.demangle_scheme, Some("itanium_name_only"));
+        assert_eq!(weak.demangle_scheme, Some("itanium"));
 
         assert_eq!(rows(&scratch.0, &binary_id, "static").total, 3);
         assert_eq!(rows(&scratch.0, &binary_id, "dynamic").total, 3);
@@ -2849,16 +2845,16 @@ mod tests {
     }
 
     #[test]
-    fn itanium_template_and_tagged_names_are_left_raw() {
-        // `void foo<int>(int)` and an ABI-tagged name: the source name alone
-        // would hide the template arguments or the tag.
-        for name in ["_Z3fooIiEvT_", "_Z3fooB5cxx11v"] {
-            assert_eq!(demangle(name), None, "{name}");
-        }
+    fn itanium_template_and_tagged_names_are_demangled() {
         assert_eq!(
-            demangle("_Z3foov"),
-            Some(("foo".to_owned(), "itanium_name_only"))
+            demangle("_Z3fooIiEvT_"),
+            Some(("foo<int>".to_owned(), "itanium"))
         );
+        assert_eq!(
+            demangle("_Z3fooB5cxx11v"),
+            Some(("foo[abi:cxx11]".to_owned(), "itanium"))
+        );
+        assert_eq!(demangle("_Z3foov"), Some(("foo".to_owned(), "itanium")));
     }
 
     #[test]

@@ -1182,6 +1182,9 @@ pub struct FrameSaves {
     /// The values recovered calls take as stack arguments: a push of one
     /// of them may pass it, and is no alignment push.
     pub stack_arguments: Vec<ValueId>,
+    /// Bit `n` (for `8..=15`) set when the source `FunctionIr` restores low
+    /// 64 bits of `v{n}` (`d{n}`) from memory (`PassSet::NATIVE_CLEANUPS`).
+    pub aapcs64_restored_d: u16,
 }
 
 /// `home_spills` is the use-types layer: under Microsoft x64 a spill of a
@@ -1192,6 +1195,7 @@ pub struct FrameSaves {
 /// is a spill below the entry stack pointer of a vector register whose
 /// entry value a tail call passes on (`passes_on_entry_value`), which the tail-call
 /// rule proved reloaded unchanged (`structure_tail::resolver_arguments`).
+#[allow(clippy::too_many_arguments)]
 fn hide_saves(
     function: &Function,
     calls: &CallTable,
@@ -1201,6 +1205,7 @@ fn hide_saves(
     home_spills: bool,
     lane_loads: bool,
     saves: Option<&FrameSaves>,
+    native_cleanups: bool,
 ) -> (Vec<String>, Vec<String>) {
     let Some(convention) = convention else {
         return Default::default();
@@ -1256,9 +1261,73 @@ fn hide_saves(
             let Op::Store { addr, v, .. } = function.value(id).op else {
                 continue;
             };
+            let Some(offset) = entry_stack_offset(function, addr, sp) else {
+                continue;
+            };
             // A big-endian store writes the swapped register value; the
             // swap is then part of the save.
             let stored = v;
+            let bits = function.value(stored).bits;
+            let spill_end = offset.saturating_add(i64::from(bits.div_ceil(8)));
+            // `PassSet::NATIVE_CLEANUPS`: AAPCS64 callee-saved `d8..d15`
+            // prologue saves (low 64 bits of entry `v8..v15`) restored on exit.
+            let d_save_source = match function.value(stored).op {
+                Op::Extract { lo: 0, v: inner } if bits == 64 => match function.value(inner).op {
+                    Op::LiveIn(live_var) => Some((live_var, Some(stored))),
+                    _ => None,
+                },
+                Op::LiveIn(live_var) if bits == 64 => Some((live_var, None)),
+                _ => None,
+            };
+            if native_cleanups
+                && convention == CallConvention::Aapcs64
+                && let Some((live_var, extract_id)) = d_save_source
+                && let Some(Variable::Register { root: vec_root }) = function
+                    .vars
+                    .get(usize::from(live_var))
+                    .map(|var| &var.variable)
+                && let Some(number) = vec_root
+                    .strip_prefix('v')
+                    .and_then(|number| number.parse::<u8>().ok())
+                    .filter(|number| (8..16).contains(number))
+                && function
+                    .blocks
+                    .first()
+                    .is_some_and(|entry| entry.body.contains(&id))
+                && spill_end <= 0
+                && !frame.escapes(offset)
+                && !read.iter().any(|&(start, bytes)| {
+                    start < spill_end && offset < start.saturating_add(bytes)
+                })
+                && (restored_low64(function, sp, offset)
+                    || saves.is_some_and(|s| s.aapcs64_restored_d & (1 << number) != 0))
+            {
+                kind[id as usize] = Kind::HiddenSave;
+                if let Some(extract) = extract_id {
+                    let mut readers = 0_usize;
+                    for value in &function.values {
+                        value.op.for_each_operand(|operand| {
+                            if operand == extract {
+                                readers += 1;
+                            }
+                        });
+                    }
+                    let mut term_ops = Vec::new();
+                    for block in 0..function.blocks.len() as u32 {
+                        term_ops.clear();
+                        terminator_operands(function, calls, block, &mut term_ops);
+                        readers += term_ops.iter().filter(|&&op| op == extract).count();
+                    }
+                    if readers == 1 {
+                        kind[extract as usize] = Kind::Skip;
+                    }
+                }
+                let name = format!("d{number}");
+                if !hidden.contains(&name) {
+                    hidden.push(name);
+                }
+                continue;
+            }
             let (v, swap) = match big_endian_memory(Some(convention))
                 .then(|| whole_byte_swap(function, v))
                 .flatten()
@@ -1272,9 +1341,6 @@ fn hide_saves(
             let Some(Variable::Register { root }) =
                 function.vars.get(usize::from(var)).map(|var| &var.variable)
             else {
-                continue;
-            };
-            let Some(offset) = entry_stack_offset(function, addr, sp) else {
                 continue;
             };
             let power = matches!(
@@ -1426,6 +1492,15 @@ fn restored_whole(function: &Function, sp: VarId, offset: i64) -> bool {
     })
 }
 
+/// Whether the function loads the low 64 bits at entry offset `offset` back:
+/// the restore of an AAPCS64 `d8..d15` save (`hide_saves`).
+fn restored_low64(function: &Function, sp: VarId, offset: i64) -> bool {
+    function.values.iter().any(|value| {
+        matches!(value.op, Op::Load { addr, .. }
+            if value.bits == 64 && entry_stack_offset(function, addr, sp) == Some(offset))
+    })
+}
+
 const LAST: i64 = i64::MAX;
 
 #[allow(clippy::too_many_arguments)]
@@ -1440,6 +1515,7 @@ fn plan(
     read_once: bool,
     lane_loads: bool,
     saves: Option<&FrameSaves>,
+    native_cleanups: bool,
     budget: &mut Budget,
 ) -> Result<Plan, LimitHit> {
     let count = function.values.len();
@@ -1622,6 +1698,7 @@ fn plan(
         home_spills,
         lane_loads,
         saves,
+        native_cleanups,
     );
     super::condense_loads::rematerialize(
         function,
@@ -5250,6 +5327,45 @@ pub fn build_shaped(
     saves: Option<&FrameSaves>,
     frame_indexes: bool,
 ) -> Result<Tree, EmitError> {
+    build_shaped_with_cleanups(
+        function,
+        calls,
+        convention,
+        switches,
+        budget,
+        readable,
+        structured,
+        declared,
+        use_types,
+        source,
+        source_returns,
+        read_once,
+        lane_loads,
+        saves,
+        frame_indexes,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_shaped_with_cleanups(
+    function: &Function,
+    calls: &CallTable,
+    convention: Option<CallConvention>,
+    switches: &Switches,
+    budget: Budget,
+    readable: bool,
+    structured: bool,
+    declared: bool,
+    use_types: bool,
+    source: bool,
+    source_returns: bool,
+    read_once: bool,
+    lane_loads: bool,
+    saves: Option<&FrameSaves>,
+    frame_indexes: bool,
+    native_cleanups: bool,
+) -> Result<Tree, EmitError> {
     let structured = structured && readable;
     if !readable {
         return build_inner(
@@ -5269,6 +5385,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            native_cleanups,
         );
     }
     if source_returns {
@@ -5289,6 +5406,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            native_cleanups,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5314,6 +5432,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            native_cleanups,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5339,6 +5458,7 @@ pub fn build_shaped(
             lane_loads,
             saves,
             frame_indexes,
+            native_cleanups,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -5365,6 +5485,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        native_cleanups,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5386,6 +5507,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        native_cleanups,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -5407,6 +5529,7 @@ pub fn build_shaped(
         lane_loads,
         saves,
         frame_indexes,
+        native_cleanups,
     )
 }
 
@@ -5428,6 +5551,7 @@ fn build_inner(
     lane_loads: bool,
     saves: Option<&FrameSaves>,
     frame_indexes: bool,
+    native_cleanups: bool,
 ) -> Result<Tree, EmitError> {
     let source = source && structured;
     let mut budget = budget;
@@ -5449,6 +5573,7 @@ fn build_inner(
         read_once,
         lane_loads,
         saves,
+        native_cleanups,
         &mut budget,
     )?;
     let blocks = function.blocks.len();

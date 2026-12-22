@@ -15,7 +15,7 @@ use crate::{
 
 use super::matcher::{MAX_GROUP_MEMBERS, Outcome, Pair};
 
-pub(crate) const DIFF_PROFILE: &str = "diff-v2";
+pub(crate) const DIFF_PROFILE: &str = "diff-v3";
 const LEGACY_DIFF_PROFILE: &str = "diff-v1";
 const MAGIC: &[u8; 8] = b"ZWDIFF01";
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;

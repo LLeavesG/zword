@@ -3106,6 +3106,27 @@ fn with_named_objects(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// Bit 117: decoupled constant-table literal recovery across architectures.
+fn with_table_literals(mut key: ProfileKey) -> ProfileKey {
+    let base = semantic_profile_of(Some(&key));
+    key.semantic_profile = semantic_profiles::with_table_literals(base).id;
+    key
+}
+
+/// Bit 118: homogeneous aligned stack arrays across architectures.
+fn with_frame_arrays(mut key: ProfileKey) -> ProfileKey {
+    let base = semantic_profile_of(Some(&key));
+    key.semantic_profile = semantic_profiles::with_frame_arrays(base).id;
+    key
+}
+
+/// Bit 119: Wave-2 native cleanups and ABI recoveries across architectures.
+fn with_native_cleanups(mut key: ProfileKey) -> ProfileKey {
+    let base = semantic_profile_of(Some(&key));
+    key.semantic_profile = semantic_profiles::with_native_cleanups(base).id;
+    key
+}
+
 fn current_rendering(key: ProfileKey) -> ProfileKey {
     let key = with_arm_operands(with_x64_declarations(with_expressions(key)));
     let key = with_prototype_widths(with_frame_cursors(with_unwind_rows(with_tail_jumps(key))));
@@ -3118,7 +3139,9 @@ fn current_rendering(key: ProfileKey) -> ProfileKey {
     if argument_slot_key(&key.name) {
         key = with_argument_slots(key);
     }
-    with_slot_types(with_named_objects(key))
+    with_native_cleanups(with_frame_arrays(with_table_literals(with_slot_types(
+        with_named_objects(key),
+    ))))
 }
 
 /// The keys with the slot types precede the keys they stand over, and
@@ -3163,19 +3186,40 @@ fn expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> + use<>
     let slotted = |newest: Option<ProfileKey>, earlier: &Option<ProfileKey>| {
         newest.or_else(|| earlier.clone()).map(with_slot_types)
     };
+    let x64_objects = pointers.clone().map(with_named_objects);
+    let x64_table = x64_objects.clone().map(with_table_literals);
+    let x64_arrays = x64_table.clone().map(with_frame_arrays);
+    let x64_cleanups = x64_arrays.clone().map(with_native_cleanups);
+    let i386_slotted = slotted(i386_objects.clone(), &leavew_tailed);
+    let i386_table = i386_slotted.clone().map(with_table_literals);
+    let i386_arrays = i386_table.clone().map(with_frame_arrays);
+    let i386_cleanups = i386_arrays.clone().map(with_native_cleanups);
+    let arm_slotted = slotted(run_slots.clone(), &Some(ordinary_tailed.clone()));
+    let arm_table = arm_slotted.clone().map(with_table_literals);
+    let arm_arrays = arm_table.clone().map(with_frame_arrays);
+    let arm_cleanups = arm_arrays.clone().map(with_native_cleanups);
     [
-        pointers.clone().map(with_named_objects),
+        x64_cleanups,
+        x64_arrays,
+        x64_table,
+        x64_objects,
         pointers,
         locals,
         widths,
         cursors,
         rows,
         tailed,
-        slotted(i386_objects.clone(), &leavew_tailed),
+        i386_cleanups,
+        i386_arrays,
+        i386_table,
+        i386_slotted,
         i386_objects,
         i386,
         leavew_tailed,
-        slotted(run_slots.clone(), &Some(ordinary_tailed.clone())),
+        arm_cleanups,
+        arm_arrays,
+        arm_table,
+        arm_slotted,
         run_slots,
         runs,
         Some(ordinary_tailed),
@@ -9527,7 +9571,37 @@ user-definitions
             let typed = (1 << 111) | (1 << 112);
             let slots = 1 << 114;
             let objects = 1 << 115;
-            if key.semantic_profile & locals == typed {
+            let tables = 1 << 117;
+            let arrays = 1 << 118;
+            let cleanups = 1 << 119;
+            if key.semantic_profile & cleanups != 0 {
+                let mut former = key.clone();
+                former.semantic_profile &= !cleanups;
+                assert!(keys.contains(&former));
+                assert_eq!(*key, super::with_native_cleanups(former.clone()));
+                assert_ne!(
+                    super::profile_id_for(limits, key).unwrap(),
+                    super::profile_id_for(limits, &former).unwrap()
+                );
+            } else if key.semantic_profile & arrays != 0 {
+                let mut former = key.clone();
+                former.semantic_profile &= !arrays;
+                assert!(keys.contains(&former));
+                assert_eq!(*key, super::with_frame_arrays(former.clone()));
+                assert_ne!(
+                    super::profile_id_for(limits, key).unwrap(),
+                    super::profile_id_for(limits, &former).unwrap()
+                );
+            } else if key.semantic_profile & tables != 0 {
+                let mut former = key.clone();
+                former.semantic_profile &= !tables;
+                assert!(keys.contains(&former));
+                assert_eq!(*key, super::with_table_literals(former.clone()));
+                assert_ne!(
+                    super::profile_id_for(limits, key).unwrap(),
+                    super::profile_id_for(limits, &former).unwrap()
+                );
+            } else if key.semantic_profile & locals == typed {
                 // A key of another architecture takes bits 111 and 112
                 // alone, and stands before the same key without them.
                 let mut former = key.clone();
@@ -9660,8 +9734,8 @@ user-definitions
                         .to_owned(),
                 );
                 assert_ne!(expected.callee_sources, replay.callee_sources);
-                expected.semantic_profile |=
-                    key.semantic_profile & (tails | cursors | widths | locals | objects);
+                expected.semantic_profile |= key.semantic_profile
+                    & (tails | cursors | widths | locals | objects | tables | arrays | cleanups);
                 if key.semantic_profile & (1 << 110) != 0 {
                     expected = super::with_unwind_rows(expected);
                 }
@@ -11619,9 +11693,11 @@ user-definitions
             assert_eq!(current.candidate_count, old.candidate_count);
             assert_ne!(current.sweep_id, old.sweep_id);
             let previous = newest_key(profile(successor));
-            let fresh = with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
-                previous.clone(),
-            ))));
+            let fresh = with_native_cleanups(with_frame_arrays(with_table_literals(
+                with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
+                    previous.clone(),
+                )))),
+            )));
             assert_eq!(
                 current.sweep_id,
                 profile_id_for(DiscoveryLimits::default(), &fresh).unwrap()
@@ -12987,20 +13063,20 @@ user-definitions
         assert_eq!(rows.semantic_profile, newest.semantic_profile | (1 << 110));
         assert_ne!(rows.callee_sources, newest.callee_sources);
         assert_eq!(rows.discovery, newest.discovery);
-        assert_eq!(keys[5], rows);
+        assert_eq!(keys[8], rows);
         let cursors = with_frame_cursors(rows.clone());
-        assert_eq!(keys[4], cursors);
+        assert_eq!(keys[7], cursors);
         let widths = with_prototype_widths(cursors);
-        assert_eq!(keys[3], widths);
+        assert_eq!(keys[6], widths);
         let locals = with_local_types(widths.clone());
-        assert_eq!(keys[2], locals);
+        assert_eq!(keys[5], locals);
         assert_eq!(
             locals.semantic_profile,
             widths.semantic_profile | semantics::X64_LOCAL_TYPE_OFFSETS
         );
         assert_eq!(locals.callee_sources, widths.callee_sources);
         let pointers = with_call_pointers(locals.clone());
-        assert_eq!(keys[1], pointers);
+        assert_eq!(keys[4], pointers);
         assert_eq!(
             pointers.semantic_profile,
             locals.semantic_profile | semantics::CALL_POINTERS_PROFILE_OFFSET
@@ -13012,19 +13088,53 @@ user-definitions
             pointers.semantic_profile | (1 << 115)
         );
         assert_eq!(objects.callee_sources, pointers.callee_sources);
-        assert_eq!(keys[0], objects);
+        assert_eq!(keys[3], objects);
+        let table = with_table_literals(objects.clone());
+        assert_eq!(keys[2], table);
+        let arrays = with_frame_arrays(table.clone());
+        assert_eq!(keys[1], arrays);
+        let cleanups = with_native_cleanups(arrays.clone());
+        assert_eq!(keys[0], cleanups);
         // The keys of other architectures have bits 111 and 112 before
         // the same keys without them.
         let slots = |key: &&ProfileKey| key.semantic_profile & (3 << 111) != 0;
-        let typed: Vec<&ProfileKey> = keys[6..].iter().filter(slots).collect();
-        assert_eq!(typed.len(), 2);
-        let keys: Vec<ProfileKey> = keys[6..]
+        let typed: Vec<&ProfileKey> = keys[9..].iter().filter(slots).collect();
+        assert_eq!(typed.len(), 8);
+        let keys: Vec<ProfileKey> = keys[9..]
             .iter()
             .filter(|key| !slots(key))
             .cloned()
             .collect();
-        assert_eq!(*typed[0], with_slot_types(keys[1].clone()));
-        assert_eq!(*typed[1], with_slot_types(keys[2].clone()));
+        assert_eq!(
+            *typed[0],
+            with_native_cleanups(with_frame_arrays(with_table_literals(with_slot_types(
+                keys[1].clone()
+            ))))
+        );
+        assert_eq!(
+            *typed[1],
+            with_frame_arrays(with_table_literals(with_slot_types(keys[1].clone())))
+        );
+        assert_eq!(
+            *typed[2],
+            with_table_literals(with_slot_types(keys[1].clone()))
+        );
+        assert_eq!(*typed[3], with_slot_types(keys[1].clone()));
+        assert_eq!(
+            *typed[4],
+            with_native_cleanups(with_frame_arrays(with_table_literals(with_slot_types(
+                keys[2].clone()
+            ))))
+        );
+        assert_eq!(
+            *typed[5],
+            with_frame_arrays(with_table_literals(with_slot_types(keys[2].clone())))
+        );
+        assert_eq!(
+            *typed[6],
+            with_table_literals(with_slot_types(keys[2].clone()))
+        );
+        assert_eq!(*typed[7], with_slot_types(keys[2].clone()));
         assert_eq!(keys[0], newest);
         // Each new key with the tail jump bits stands before the keys a
         // plan could have before the bits, in their order.
@@ -13123,6 +13233,18 @@ user-definitions
         );
         let fresh = fixture.prepare();
         assert_eq!(
+            fresh.sweep_id,
+            profile_id_for(plan_limits(limits, &cleanups), &cleanups)?
+        );
+        assert_ne!(
+            fresh.sweep_id,
+            profile_id_for(plan_limits(limits, &arrays), &arrays)?
+        );
+        assert_ne!(
+            fresh.sweep_id,
+            profile_id_for(plan_limits(limits, &table), &table)?
+        );
+        assert_ne!(
             fresh.sweep_id,
             profile_id_for(plan_limits(limits, &objects), &objects)?
         );
@@ -13361,8 +13483,10 @@ user-definitions
         assert!(!semantic_profile_of(Some(&cpu.newest_key(name))).has_stack_store_coverage());
         assert_eq!(
             current_rendering(cpu.newest_key(name)),
-            with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
-                leavew_newest_key(profile(name))
+            with_native_cleanups(with_frame_arrays(with_table_literals(with_slot_types(
+                with_tail_jumps(with_arm_operands(with_expressions(leavew_newest_key(
+                    profile(name)
+                ))))
             ))))
         );
         Ok(())
@@ -13423,8 +13547,8 @@ user-definitions
             default.sweep_id,
             profile_id_for(
                 limits,
-                &with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
-                    key.clone()
+                &with_native_cleanups(with_frame_arrays(with_table_literals(with_slot_types(
+                    with_tail_jumps(with_arm_operands(with_expressions(key.clone())))
                 ))))
             )?
         );
@@ -13580,16 +13704,19 @@ user-definitions
         );
         let listed = detached_semantic_keys(profile(v191)).collect::<Vec<_>>();
         assert_eq!(listed[0], newest);
-        assert_eq!(listed[0], with_named_objects(listed[1].clone()));
+        assert_eq!(listed[0], with_native_cleanups(listed[1].clone()));
+        assert_eq!(listed[1], with_frame_arrays(listed[2].clone()));
+        assert_eq!(listed[2], with_table_literals(listed[3].clone()));
+        assert_eq!(listed[3], with_named_objects(listed[4].clone()));
         assert_eq!(
-            listed[1].semantic_profile,
-            newest.semantic_profile & !(1 << 115)
+            listed[4].semantic_profile,
+            listed[3].semantic_profile & !(1 << 115)
         );
         assert_eq!(
-            listed[2].semantic_profile,
-            listed[1].semantic_profile & !semantic_profiles::CALL_POINTERS_PROFILE_OFFSET
+            listed[5].semantic_profile,
+            listed[4].semantic_profile & !semantic_profiles::CALL_POINTERS_PROFILE_OFFSET
         );
-        assert_ne!(listed[2].callee_sources, newest.callee_sources);
+        assert_ne!(listed[5].callee_sources, newest.callee_sources);
         let shifted = fixture.prepare_shifted(v145)?;
         assert_eq!(
             shifted.sweep_id,
@@ -13667,7 +13794,12 @@ user-definitions
         assert_eq!(locals.callee_sources, owned.callee_sources);
         assert_eq!(
             fresh.semantic_profile,
-            locals.semantic_profile | (1 << 115) | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET
+            locals.semantic_profile
+                | (1 << 115)
+                | (1 << 117)
+                | (1 << 118)
+                | (1 << 119)
+                | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET
         );
         assert_ne!(fresh.callee_sources, locals.callee_sources);
         assert_ne!(fresh.callee_sources, tailed.callee_sources);
@@ -13680,15 +13812,21 @@ user-definitions
         let listed: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
         assert_eq!(listed[0], fresh);
         let pointers = with_call_pointers(locals.clone());
-        assert_eq!(listed[1], pointers);
-        assert_eq!(listed[2], locals);
-        assert_eq!(listed[3], widths);
-        assert_eq!(listed[4], with_frame_cursors(owned.clone()));
-        assert_eq!(listed[5], owned);
+        let objects = with_named_objects(pointers.clone());
+        let table = with_table_literals(objects.clone());
+        let arrays = with_frame_arrays(table.clone());
+        assert_eq!(listed[1], arrays);
+        assert_eq!(listed[2], table);
+        assert_eq!(listed[3], objects);
+        assert_eq!(listed[4], pointers);
+        assert_eq!(listed[5], locals);
+        assert_eq!(listed[6], widths);
+        assert_eq!(listed[7], with_frame_cursors(owned.clone()));
+        assert_eq!(listed[8], owned);
         assert!(
-            listed[6..]
+            listed[9..]
                 .iter()
-                .all(|key| (key.semantic_profile & !(3 << 111)) >> 110 == 0)
+                .all(|key| (key.semantic_profile & !((3 << 111) | (7 << 117))) >> 110 == 0)
         );
         for earlier in [
             tailed.clone(),
@@ -13722,6 +13860,7 @@ user-definitions
             let current = current_rendering(key.clone());
             assert_eq!(current.discovery, key.discovery, "{other}");
             let newer = (3 << 114)
+                | (7 << 117)
                 | (7 << 120)
                 | semantic_profiles::X64_LOCAL_TYPE_OFFSETS
                 | semantic_profiles::CALL_POINTERS_PROFILE_OFFSET;
@@ -14389,13 +14528,20 @@ user-definitions
             let keys = expression_keys(&profile(name)).collect::<Vec<_>>();
             assert_eq!(keys[0], current_rendering(newest_key(profile(name))));
             let mut prior = keys[0].clone();
-            for (index, bits) in [(1, 3 << 111), (2, 1 << 114), (3, 1 << 122)] {
+            for (index, bits) in [
+                (1, 1 << 119),
+                (2, 1 << 118),
+                (3, 1 << 117),
+                (4, 3 << 111),
+                (5, 1 << 114),
+                (6, 1 << 122),
+            ] {
                 assert_eq!(prior.semantic_profile & bits, bits);
                 prior.semantic_profile &= !bits;
                 assert_eq!(keys[index], prior);
             }
             assert!(
-                keys[3..]
+                keys[6..]
                     .iter()
                     .all(|k| k.semantic_profile & ((1 << 122) | (1 << 114)) == 0)
             );
@@ -14411,13 +14557,20 @@ user-definitions
         let newest = SnapshotCpu::I386.newest_key(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE);
         assert_eq!(keys[0], current_rendering(newest));
         let mut prior = keys[0].clone();
-        for (index, bits) in [(1, 3 << 111), (2, 1 << 115), (3, 1 << 114)] {
+        for (index, bits) in [
+            (1, 1 << 119),
+            (2, 1 << 118),
+            (3, 1 << 117),
+            (4, 3 << 111),
+            (5, 1 << 115),
+            (6, 1 << 114),
+        ] {
             assert_eq!(prior.semantic_profile & bits, bits);
             prior.semantic_profile &= !bits;
             assert_eq!(keys[index], prior);
         }
         assert!(
-            keys[3..]
+            keys[6..]
                 .iter()
                 .all(|key| key.semantic_profile & (3 << 114) == 0)
         );

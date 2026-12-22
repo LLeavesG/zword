@@ -710,6 +710,56 @@ pub(crate) fn run(old: &Side<'_>, new: &Side<'_>, use_names: bool) -> Outcome {
                         for (o, n) in olds.iter().zip(&news) {
                             *candidates.entry((*o, *n)).or_insert(0) |= source::GAP;
                         }
+                    } else if !olds.is_empty() && !news.is_empty() {
+                        // Large unequal gap (e.g., C++ template/function insertions between
+                        // anchors): peel exact strict-hash prefix & suffix, then sub-bucket the
+                        // remaining middle by (strict_hash, token_count).
+                        let same_code = |o_ord: u32, n_ord: u32| -> bool {
+                            let ofn = &old.features.functions[o_ord as usize];
+                            let nfn = &new.features.functions[n_ord as usize];
+                            ofn.token_count >= MIN_EXACT_TOKENS
+                                && ofn.token_count == nfn.token_count
+                                && ofn.strict_hash == nfn.strict_hash
+                        };
+                        let min_len = olds.len().min(news.len());
+                        let mut pref = 0;
+                        while pref < min_len && same_code(olds[pref], news[pref]) {
+                            *candidates.entry((olds[pref], news[pref])).or_insert(0) |= source::GAP;
+                            pref += 1;
+                        }
+                        let rem_min = min_len - pref;
+                        let mut suff = 0;
+                        while suff < rem_min
+                            && same_code(olds[olds.len() - 1 - suff], news[news.len() - 1 - suff])
+                        {
+                            let o_ord = olds[olds.len() - 1 - suff];
+                            let n_ord = news[news.len() - 1 - suff];
+                            *candidates.entry((o_ord, n_ord)).or_insert(0) |= source::GAP;
+                            suff += 1;
+                        }
+                        let mid_old = &olds[pref..olds.len() - suff];
+                        let mid_new = &news[pref..news.len() - suff];
+                        if !mid_old.is_empty() && !mid_new.is_empty() {
+                            let mut old_sub: BTreeMap<(u64, u32), Vec<u32>> = BTreeMap::new();
+                            let mut new_sub: BTreeMap<(u64, u32), Vec<u32>> = BTreeMap::new();
+                            for &o_ord in mid_old {
+                                let f = &old.features.functions[o_ord as usize];
+                                if f.token_count >= MIN_EXACT_TOKENS {
+                                    old_sub.entry((f.strict_hash, f.token_count)).or_default().push(o_ord);
+                                }
+                            }
+                            for &n_ord in mid_new {
+                                let f = &new.features.functions[n_ord as usize];
+                                if f.token_count >= MIN_EXACT_TOKENS {
+                                    new_sub.entry((f.strict_hash, f.token_count)).or_default().push(n_ord);
+                                }
+                            }
+                            for (key, bo) in &old_sub {
+                                if let Some(bn) = new_sub.get(key) {
+                                    add_products(&mut candidates, bo, bn, source::GAP, MAX_BUCKET);
+                                }
+                            }
+                        }
                     }
                 }
                 if previous.is_none_or(|(_, pn)| n > pn) {

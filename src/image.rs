@@ -439,6 +439,7 @@ struct DyldSegmentSource {
 struct ElfMetadata {
     unwind_headers: Vec<ElfMetadataRegion>,
     dynamic_regions: Vec<ElfMetadataRegion>,
+    dynamic_regions_32: Vec<ElfMetadataRegion>,
     linked_sections: bool,
     lifecycle_file_type: Option<elf::FileType>,
     little_endian_elf64: bool,
@@ -459,6 +460,7 @@ struct ElfMetadata {
     /// images keep `EI_OSABI` 0.
     openbsd_program_header: bool,
     r5900_code_ranges: Option<Vec<Range<u64>>>,
+    elf_code_ranges: OnceLock<Option<Vec<Range<u64>>>>,
     cell_isa: Option<CellIsa>,
     cell_code_ranges: Option<Vec<Range<u64>>>,
     ppu_entry: Option<ps3_ppu::PpuDescriptor>,
@@ -2166,8 +2168,11 @@ impl Image {
     /// little-endian ELF64 image, and whether more were left unread. A
     /// loader stores `load base + addend` in the slot, and the addresses of
     /// this image assume a load base of zero.
+    ///
+    /// Decodes `DT_RELA`, `DT_RELR`, and `DT_ANDROID_RELR`.
     pub(crate) fn elf_relative_relocations(&self, limit: usize) -> Result<(Vec<(u64, u64)>, bool)> {
         const RELA_BYTES: u64 = 24;
+        const RELR_BYTES: u64 = 8;
         let mut found = Vec::new();
         if self.info.format != "elf" || !self.elf_metadata.little_endian_elf64 {
             return Ok((found, false));
@@ -2181,35 +2186,115 @@ impl Image {
             "aarch64" => 1027,
             _ => return Ok((found, false)),
         };
-        let (mut address, mut size) = (None, None);
+        let (mut rela_addr, mut rela_size) = (None, None);
+        let (mut relr_addr, mut relr_size) = (None, None);
+        let (mut android_relr_addr, mut android_relr_size) = (None, None);
         for row in dynamic.chunks_exact(16) {
-            match u64_at(row, 0, endian)? {
-                7 => address = address.or(Some(u64_at(row, 8, endian)?)),
-                8 => size = size.or(Some(u64_at(row, 8, endian)?)),
+            let tag = u64_at(row, 0, endian)?;
+            if tag == 0 {
+                break;
+            }
+            match tag {
+                7 => rela_addr = rela_addr.or(Some(u64_at(row, 8, endian)?)),
+                8 => rela_size = rela_size.or(Some(u64_at(row, 8, endian)?)),
+                35 => relr_size = relr_size.or(Some(u64_at(row, 8, endian)?)),
+                36 => relr_addr = relr_addr.or(Some(u64_at(row, 8, endian)?)),
+                0x6fff_e000 => {
+                    android_relr_addr = android_relr_addr.or(Some(u64_at(row, 8, endian)?))
+                }
+                0x6fff_e001 => {
+                    android_relr_size = android_relr_size.or(Some(u64_at(row, 8, endian)?))
+                }
                 _ => {}
             }
         }
-        let (Some(address), Some(size)) = (address, size) else {
-            return Ok((found, false));
-        };
-        let rows = size / RELA_BYTES;
-        let mut row = 0;
-        while row < rows {
-            let batch = (rows - row).min(2048);
-            let start = address
-                .checked_add(row * RELA_BYTES)
-                .context("ELF relocation table address overflow")?;
-            let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
-            for entry in bytes.chunks_exact(RELA_BYTES as usize) {
-                if u64_at(entry, 8, endian)? != relative {
-                    continue;
+        if let (Some(address), Some(size)) = (rela_addr, rela_size) {
+            let rows = size / RELA_BYTES;
+            let mut row = 0;
+            while row < rows {
+                let batch = (rows - row).min(2048);
+                let start = address
+                    .checked_add(row * RELA_BYTES)
+                    .context("ELF relocation table address overflow")?;
+                let bytes = self.read_elf_metadata(start, batch * RELA_BYTES)?;
+                for entry in bytes.chunks_exact(RELA_BYTES as usize) {
+                    if u64_at(entry, 8, endian)? != relative {
+                        continue;
+                    }
+                    if found.len() == limit {
+                        return Ok((found, true));
+                    }
+                    found.push((u64_at(entry, 0, endian)?, u64_at(entry, 16, endian)?));
                 }
-                if found.len() == limit {
-                    return Ok((found, true));
-                }
-                found.push((u64_at(entry, 0, endian)?, u64_at(entry, 16, endian)?));
+                row += batch;
             }
-            row += batch;
+        }
+        let mut slot_cache: (u64, Vec<u8>) = (0, Vec::new());
+        let mut read_slot_addend = |slot: u64| -> Option<u64> {
+            if let Some(delta) = slot.checked_sub(slot_cache.0)
+                && let Ok(at) = usize::try_from(delta)
+                && let Some(slice) = slot_cache.1.get(at..at + 8)
+            {
+                return u64_at(slice, 0, endian).ok();
+            }
+            let page = slot & !0xfff;
+            if let Ok(mapped) = self.read_mapped_prefix(page, 4096) {
+                let delta = (slot - page) as usize;
+                if let Some(slice) = mapped.bytes.get(delta..delta + 8) {
+                    let addend = u64_at(slice, 0, endian).ok();
+                    slot_cache = (page, mapped.bytes);
+                    return addend;
+                }
+            }
+            let mapped = self.read_mapped_bytes(slot, 8).ok()?;
+            u64_at(&mapped.bytes, 0, endian).ok()
+        };
+        for (address, size) in [
+            (relr_addr, relr_size),
+            (android_relr_addr, android_relr_size),
+        ] {
+            let (Some(address), Some(size)) = (address, size) else {
+                continue;
+            };
+            let rows = size / RELR_BYTES;
+            let mut row = 0;
+            let mut base = 0_u64;
+            while row < rows {
+                let batch = (rows - row).min(2048);
+                let start = address
+                    .checked_add(row * RELR_BYTES)
+                    .context("ELF RELR table address overflow")?;
+                let bytes = self.read_elf_metadata(start, batch * RELR_BYTES)?;
+                for entry in bytes.chunks_exact(RELR_BYTES as usize) {
+                    let word = u64_at(entry, 0, endian)?;
+                    if word & 1 == 0 {
+                        if let Some(addend) = read_slot_addend(word) {
+                            if found.len() >= limit {
+                                return Ok((found, true));
+                            }
+                            found.push((word, addend));
+                        }
+                        base = word.wrapping_add(RELR_BYTES);
+                    } else {
+                        let mut bits = word >> 1;
+                        let mut slot = base;
+                        while bits != 0 {
+                            if bits & 1 != 0
+                                && let Some(addend) = read_slot_addend(slot)
+                            {
+                                if found.len() >= limit {
+                                    return Ok((found, true));
+                                }
+                                found.push((slot, addend));
+                            }
+                            bits >>= 1;
+                            slot = slot.wrapping_add(RELR_BYTES);
+                        }
+                        base = base.wrapping_add(63 * RELR_BYTES);
+                    }
+                }
+                row += batch;
+            }
         }
         Ok((found, false))
     }
@@ -2218,11 +2303,88 @@ impl Image {
     /// with a well-known noreturn name. Reads are bounded: at most 65,536
     /// relocations, one symbol row and at most 64 name bytes for each.
     fn elf_noreturn_slots(&self) -> Result<BTreeMap<u64, String>> {
-        const RELA_BYTES: u64 = 24;
-        const SYMBOL_BYTES: u64 = 24;
         const MAX_RELOCATIONS: u64 = 65_536;
         const MAX_NAME_BYTES: u64 = 64;
         let mut slots = BTreeMap::new();
+        if self.elf_metadata.arm32 {
+            const SYMBOL_BYTES: u64 = 16;
+            let Some((dynamic, endian)) = self.elf_dynamic_bytes_32()? else {
+                return Ok(slots);
+            };
+            let mut tags = BTreeMap::new();
+            for row in dynamic.chunks_exact(8) {
+                let tag = u64::from(u32_at(row, 0, endian)?);
+                if tag == 0 {
+                    break;
+                }
+                tags.entry(tag).or_insert(u64::from(u32_at(row, 4, endian)?));
+            }
+            let (Some(&symbols), Some(&strings), Some(&strings_size)) =
+                (tags.get(&6), tags.get(&5), tags.get(&10))
+            else {
+                return Ok(slots);
+            };
+            if tags.get(&11).is_some_and(|size| *size != SYMBOL_BYTES) {
+                return Ok(slots);
+            }
+            let jmprel_bytes = match tags.get(&20) {
+                Some(&17) => Some(8_u64),
+                Some(&7) => Some(12_u64),
+                _ => None,
+            };
+            let tables = [
+                (tags.get(&23), tags.get(&2), jmprel_bytes),
+                (tags.get(&17), tags.get(&18), Some(8_u64)),
+                (tags.get(&7), tags.get(&8), Some(12_u64)),
+            ];
+            let mut names: BTreeMap<u64, Option<String>> = BTreeMap::new();
+            let mut remaining = MAX_RELOCATIONS;
+            for (address, size, entry_bytes) in tables {
+                let (Some(&address), Some(&size), Some(entry_bytes)) =
+                    (address, size, entry_bytes)
+                else {
+                    continue;
+                };
+                let rows = (size / entry_bytes).min(remaining);
+                remaining -= rows;
+                let mut row = 0;
+                while row < rows {
+                    let batch = (rows - row).min(2048);
+                    let Some(start) = address.checked_add(row * entry_bytes) else {
+                        break;
+                    };
+                    let bytes = self.read_elf_metadata(start, batch * entry_bytes)?;
+                    for entry in bytes.chunks_exact(entry_bytes as usize) {
+                        let slot = u64::from(u32_at(entry, 0, endian)?);
+                        let info = u32_at(entry, 4, endian)?;
+                        let symbol = u64::from(info >> 8);
+                        if symbol == 0 || !matches!(info & 0xff, 21 | 22) {
+                            continue;
+                        }
+                        let name = names.entry(symbol).or_insert_with(|| {
+                            let row = symbols.checked_add(symbol.checked_mul(SYMBOL_BYTES)?)?;
+                            let offset = u64::from(
+                                u32_at(&self.read_elf_metadata(row, 4).ok()?, 0, endian).ok()?,
+                            );
+                            let length = strings_size.checked_sub(offset)?.min(MAX_NAME_BYTES);
+                            let bytes = self
+                                .read_elf_metadata(strings.checked_add(offset)?, length)
+                                .ok()?;
+                            let end = bytes.iter().position(|&byte| byte == 0)?;
+                            let name = std::str::from_utf8(&bytes[..end]).ok()?;
+                            crate::analysis::is_noreturn_name(name, false).then(|| name.to_owned())
+                        });
+                        if let Some(name) = name {
+                            slots.insert(slot, name.clone());
+                        }
+                    }
+                    row += batch;
+                }
+            }
+            return Ok(slots);
+        }
+        const RELA_BYTES: u64 = 24;
+        const SYMBOL_BYTES: u64 = 24;
         if !self.elf_metadata.little_endian_elf64 {
             return Ok(slots);
         }
@@ -2322,6 +2484,16 @@ impl Image {
                 _ => BTreeMap::new(),
             }
         })
+    }
+
+    /// Loader-bound import and export relocation slots (`R_ARM_GLOB_DAT` /
+    /// `R_ARM_JUMP_SLOT`) of a little-endian ARM32 ELF image (`PassSet::NATIVE_CLEANUPS`).
+    pub(crate) fn arm32_elf_import_slots(&self) -> BTreeMap<u64, ImportSlot> {
+        if self.elf_metadata.arm32 {
+            self.elf_import_slots().unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        }
     }
 
     /// Entries of the Mach-O symbol stub sections (`S_SYMBOL_STUBS`, such
@@ -2505,11 +2677,109 @@ impl Image {
     }
 
     fn elf_import_slots(&self) -> Result<BTreeMap<u64, ImportSlot>> {
-        const RELA_BYTES: u64 = 24;
-        const SYMBOL_BYTES: u64 = 24;
         const MAX_RELOCATIONS: u64 = 262_144;
         const MAX_NAME_BYTES: u64 = 256;
         let mut slots = BTreeMap::new();
+        if self.elf_metadata.arm32 {
+            const SYMBOL_BYTES: u64 = 16;
+            let Some((dynamic, endian)) = self.elf_dynamic_bytes_32()? else {
+                return Ok(slots);
+            };
+            let mut tags = BTreeMap::new();
+            for row in dynamic.chunks_exact(8) {
+                let tag = u64::from(u32_at(row, 0, endian)?);
+                if tag == 0 {
+                    break;
+                }
+                tags.entry(tag).or_insert(u64::from(u32_at(row, 4, endian)?));
+            }
+            let (Some(&symbols), Some(&strings), Some(&strings_size)) =
+                (tags.get(&6), tags.get(&5), tags.get(&10))
+            else {
+                return Ok(slots);
+            };
+            if tags.get(&11).is_some_and(|size| *size != SYMBOL_BYTES) {
+                return Ok(slots);
+            }
+            let jmprel_bytes = match tags.get(&20) {
+                Some(&17) => Some(8_u64),
+                Some(&7) => Some(12_u64),
+                _ => None,
+            };
+            let tables = [
+                (tags.get(&23), tags.get(&2), jmprel_bytes),
+                (tags.get(&17), tags.get(&18), Some(8_u64)),
+                (tags.get(&7), tags.get(&8), Some(12_u64)),
+            ];
+            type Named = Option<(String, u64, u64)>;
+            let mut names: BTreeMap<u64, Named> = BTreeMap::new();
+            let mut remaining = MAX_RELOCATIONS;
+            for (address, size, entry_bytes) in tables {
+                let (Some(&address), Some(&size), Some(entry_bytes)) =
+                    (address, size, entry_bytes)
+                else {
+                    continue;
+                };
+                let rows = (size / entry_bytes).min(remaining);
+                remaining -= rows;
+                let mut row = 0;
+                while row < rows {
+                    let batch = (rows - row).min(2048);
+                    let Some(start) = address.checked_add(row * entry_bytes) else {
+                        break;
+                    };
+                    let bytes = self.read_elf_metadata(start, batch * entry_bytes)?;
+                    for (index, entry) in bytes.chunks_exact(entry_bytes as usize).enumerate() {
+                        let slot = u64::from(u32_at(entry, 0, endian)?);
+                        let info = u32_at(entry, 4, endian)?;
+                        let symbol = u64::from(info >> 8);
+                        if symbol == 0 || !matches!(info & 0xff, 21 | 22) {
+                            continue;
+                        }
+                        let named = names.entry(symbol).or_insert_with(|| {
+                            let row = symbols.checked_add(symbol.checked_mul(SYMBOL_BYTES)?)?;
+                            let symbol_file_offset = self.elf_file_offset(row, SYMBOL_BYTES)?;
+                            let offset = u64::from(
+                                u32_at(&self.read_elf_metadata(row, 4).ok()?, 0, endian).ok()?,
+                            );
+                            let length = strings_size.checked_sub(offset)?.min(MAX_NAME_BYTES);
+                            let name_address = strings.checked_add(offset)?;
+                            let bytes = self.read_elf_metadata(name_address, length).ok()?;
+                            let end = bytes.iter().position(|&byte| byte == 0)?;
+                            let name = std::str::from_utf8(&bytes[..end]).ok()?;
+                            if name.is_empty() || name.chars().any(char::is_control) {
+                                return None;
+                            }
+                            let name_file_offset =
+                                self.elf_file_offset(name_address, end as u64)?;
+                            Some((name.to_owned(), name_file_offset, symbol_file_offset))
+                        });
+                        let Some((name, name_file_offset, symbol_file_offset)) = named.clone()
+                        else {
+                            continue;
+                        };
+                        let relocation = start + index as u64 * entry_bytes;
+                        let (Some(slot_file_offset), Some(binding_file_offset)) = (
+                            self.elf_file_offset(slot, 4),
+                            self.elf_file_offset(relocation, entry_bytes),
+                        ) else {
+                            continue;
+                        };
+                        slots.entry(slot).or_insert(ImportSlot {
+                            name: Some((name, name_file_offset)),
+                            slot_file_offset,
+                            binding_file_offset,
+                            symbol_file_offset: Some(symbol_file_offset),
+                            library: None,
+                        });
+                    }
+                    row += batch;
+                }
+            }
+            return Ok(slots);
+        }
+        const RELA_BYTES: u64 = 24;
+        const SYMBOL_BYTES: u64 = 24;
         if !self.elf_metadata.little_endian_elf64 {
             return Ok(slots);
         }
@@ -2636,12 +2906,12 @@ impl Image {
     /// the PLT. Read once from the slots of [`Image::import_slots`] and the
     /// symbol row each names.
     pub(crate) fn elf_slot_definitions(&self) -> &BTreeMap<u64, ElfSlotDefinition> {
-        const SYMBOL_BYTES: usize = 24;
         const STT_FUNC: u8 = 2;
         const STT_GNU_IFUNC: u8 = 10;
         self.function_evidence.elf_slot_definitions.get_or_init(|| {
             let mut found = BTreeMap::new();
-            if self.info.format != "elf" || !self.elf_metadata.little_endian_elf64 {
+            let elf64 = self.elf_metadata.little_endian_elf64;
+            if self.info.format != "elf" || !elf64 {
                 return found;
             }
             for (&slot, bound) in self.import_slots() {
@@ -2650,13 +2920,18 @@ impl Image {
                 else {
                     continue;
                 };
-                let mut row = [0_u8; SYMBOL_BYTES];
-                if self.read_source(0, symbol, &mut row).is_err() {
-                    continue;
-                }
-                let kind = row[4] & 0xf;
-                let section = u16::from_le_bytes([row[6], row[7]]);
-                let address = u64::from_le_bytes(row[8..16].try_into().expect("eight bytes"));
+                let (kind, section, address, interposable) = {
+                    let mut row = [0_u8; 24];
+                    if self.read_source(0, symbol, &mut row).is_err() {
+                        continue;
+                    }
+                    (
+                        row[4] & 0xf,
+                        u16::from_le_bytes([row[6], row[7]]),
+                        u64::from_le_bytes(row[8..16].try_into().expect("eight bytes")),
+                        row[5] & 3 == 0,
+                    )
+                };
                 if section == 0
                     || !matches!(kind, STT_FUNC | STT_GNU_IFUNC)
                     || address == 0
@@ -2671,12 +2946,64 @@ impl Image {
                         address,
                         // STV_DEFAULT: another object's definition of the
                         // symbol may come first at run time.
-                        interposable: row[5] & 3 == 0,
+                        interposable,
                     },
                 );
             }
             found
         })
+    }
+
+    /// Relocation pointer slots (`GLOB_DAT` / `JUMP_SLOT`) bound to defined
+    /// `STT_OBJECT` globals in an ELF shared object (`PassSet::NATIVE_CLEANUPS`).
+    pub(crate) fn elf_data_slot_definitions(&self) -> Vec<(u64, String)> {
+        const STT_OBJECT: u8 = 1;
+        let mut found = Vec::new();
+        if self.info.format != "elf" {
+            return found;
+        }
+        let elf64 = self.elf_metadata.little_endian_elf64;
+        let arm32 = self.elf_metadata.arm32;
+        if !elf64 && !arm32 {
+            return found;
+        }
+        let arm32_slots = if arm32 {
+            Some(self.arm32_elf_import_slots())
+        } else {
+            None
+        };
+        let slots = arm32_slots.as_ref().unwrap_or_else(|| self.import_slots());
+        for (&slot, bound) in slots {
+            let (Some((name, _)), Some(symbol)) = (bound.name.as_ref(), bound.symbol_file_offset)
+            else {
+                continue;
+            };
+            let (kind, section, address) = if elf64 {
+                let mut row = [0_u8; 24];
+                if self.read_source(0, symbol, &mut row).is_err() {
+                    continue;
+                }
+                (
+                    row[4] & 0xf,
+                    u16::from_le_bytes([row[6], row[7]]),
+                    u64::from_le_bytes(row[8..16].try_into().expect("eight bytes")),
+                )
+            } else {
+                let mut row = [0_u8; 16];
+                if self.read_source(0, symbol, &mut row).is_err() {
+                    continue;
+                }
+                (
+                    row[12] & 0xf,
+                    u16::from_le_bytes([row[14], row[15]]),
+                    u64::from(u32::from_le_bytes(row[4..8].try_into().expect("four bytes"))),
+                )
+            };
+            if kind == STT_OBJECT && section != 0 && address != 0 {
+                found.push((slot, name.clone()));
+            }
+        }
+        found
     }
 
     fn macho_import_slots(&self) -> Result<(BTreeMap<u64, ImportSlot>, Vec<(u64, u64)>)> {
@@ -3030,6 +3357,43 @@ impl Image {
 
     pub(crate) fn r5900_code_ranges(&self) -> Option<&[Range<u64>]> {
         self.elf_metadata.r5900_code_ranges.as_deref()
+    }
+
+    /// Validated `SHF_EXECINSTR` section ranges for linked ELF images, merged
+    /// in address order. Excludes non-code headers/rodata/eh_frame mapped
+    /// inside an executable `PT_LOAD` segment.
+    pub(crate) fn elf_code_ranges(&self) -> Option<&[Range<u64>]> {
+        if self.info.format != "elf" || !self.elf_metadata.linked_sections {
+            return None;
+        }
+        self.elf_metadata
+            .elf_code_ranges
+            .get_or_init(|| {
+                let file = self.file.lock().ok()?;
+                let cache = object::read::ReadCache::new(file.try_clone().ok()?);
+                let bounded = BoundedObjectRead::new(&cache, None);
+                let object = object::File::parse(&bounded).ok()?;
+                let executable =
+                    elf_executable_sections(&object, &self.info.segments, 16_384, None).ok()?;
+                let mut sections: Vec<Range<u64>> = executable
+                    .into_values()
+                    .map(|(start, end)| start..end)
+                    .collect();
+                sections.sort_unstable_by_key(|r| (r.start, r.end));
+                let merged = merge_instruction_ranges(sections)?;
+                if let Some(entry) = self.info.entry
+                    && self
+                        .info
+                        .segments
+                        .iter()
+                        .any(|s| s.executable && entry >= s.address && entry < s.address + s.memory_size)
+                    && !merged.iter().any(|r| r.contains(&entry))
+                {
+                    return None;
+                }
+                Some(merged)
+            })
+            .as_deref()
     }
 
     pub(crate) fn r5900_elf_flags(&self) -> Option<u32> {
@@ -4546,7 +4910,8 @@ impl Image {
         })?))
     }
 
-    /// Reads distinct addresses declared by an ELF unwind index. The index
+    /// Reads distinct addresses declared by an ELF unwind index, or directly
+    /// from `.eh_frame` FDEs when `PT_GNU_EH_FRAME` is absent. The index
     /// does not independently verify function boundaries or instruction bytes.
     pub(crate) fn unwind_function_starts(&self) -> Result<Vec<u64>> {
         let mut addresses: Vec<u64> = self
@@ -4554,8 +4919,137 @@ impl Image {
             .into_iter()
             .map(|(address, _)| address)
             .collect();
+        if addresses.is_empty()
+            && self.info.format == "elf"
+            && self.elf_metadata.linked_sections
+            && self.info.architecture != crate::mips::R5900_ARCHITECTURE
+        {
+            addresses = self.elf_eh_frame_starts().unwrap_or_default();
+        }
         addresses.dedup();
         Ok(addresses)
+    }
+
+    /// Reads FDE initial_location starts from a mapped, uncompressed `.eh_frame`
+    /// section when `PT_GNU_EH_FRAME` is not present.
+    fn elf_eh_frame_starts(&self) -> Result<Vec<u64>> {
+        const MAX_EH_FRAME_BYTES: u64 = 64 * 1024 * 1024;
+        let (section_addr, size, ptr_bytes, big) = {
+            let file = self
+                .file
+                .lock()
+                .map_err(|_| anyhow!("file lock poisoned"))?;
+            let cache = object::read::ReadCache::new(file.try_clone()?);
+            drop(file);
+            let bounded = BoundedObjectRead::new(&cache, None);
+            let object = object::File::parse(&bounded)?;
+            let Some(section) = object
+                .sections()
+                .find(|s| s.name_bytes().ok() == Some(b".eh_frame"))
+            else {
+                return Ok(Vec::new());
+            };
+            let SectionFlags::Elf { sh_flags, .. } = section.flags() else {
+                return Ok(Vec::new());
+            };
+            let Some((offset, size)) = section.file_range() else {
+                return Ok(Vec::new());
+            };
+            let section_addr = section.address();
+            if !sh_flags.contains(elf::SHF_ALLOC)
+                || sh_flags.contains(elf::SHF_COMPRESSED)
+                || size == 0
+                || size > MAX_EH_FRAME_BYTES
+                || !self.has_file_mapping(section_addr, size, Some(offset))
+            {
+                return Ok(Vec::new());
+            }
+            let big = !object.is_little_endian();
+            let ptr_bytes: usize = if object.is_64() { 8 } else { 4 };
+            (section_addr, size, ptr_bytes, big)
+        };
+        let bytes = self.read_mapped_bytes(section_addr, size as usize)?.bytes;
+        let starts = parse_eh_frame_fde_starts(&bytes, section_addr, ptr_bytes, big);
+        let mut out: Vec<u64> = starts
+            .into_iter()
+            .filter(|&addr| self.is_executable_address(addr))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Reads `(slot_addr, symbol_name)` pairs from ELF `.rela.plt` / `.rel.plt`
+    /// `JUMP_SLOT` relocations, including defined dynamic symbols called via PLT.
+    pub(crate) fn elf_jump_slot_names(&self) -> Result<Vec<(u64, String)>> {
+        const MAX_PLT_RELOCS: usize = 65_536;
+        const MAX_NAME_BYTES: usize = 256;
+        if self.info.format != "elf" || !self.elf_metadata.linked_sections {
+            return Ok(Vec::new());
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let object = object::File::parse(&bounded)?;
+        let is_64 = object.is_64();
+        let big = !object.is_little_endian();
+        let dynsyms: BTreeMap<usize, String> = object
+            .dynamic_symbols()
+            .filter_map(|sym| {
+                let name = sym
+                    .name_bytes()
+                    .ok()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .filter(|n| !n.is_empty() && n.len() <= MAX_NAME_BYTES)?;
+                Some((sym.index().0, name.to_owned()))
+            })
+            .collect();
+        if dynsyms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for section in object.sections() {
+            let Ok(name) = section.name_bytes() else {
+                continue;
+            };
+            if !matches!(name, b".rela.plt" | b".rel.plt") {
+                continue;
+            }
+            let rela = name == b".rela.plt";
+            let entry_size = match (is_64, rela) {
+                (true, true) => 24usize,
+                (true, false) => 16usize,
+                (false, true) => 12usize,
+                (false, false) => 8usize,
+            };
+            let Ok(data) = section.data() else {
+                continue;
+            };
+            for raw in data.chunks_exact(entry_size).take(MAX_PLT_RELOCS) {
+                let (slot, sym_idx, rtype) = if is_64 {
+                    let info = read_endian_u64(raw, 8, big);
+                    (read_endian_u64(raw, 0, big), (info >> 32) as usize, info as u32)
+                } else {
+                    let info = read_endian_u32(raw, 4, big);
+                    (
+                        u64::from(read_endian_u32(raw, 0, big)),
+                        (info >> 8) as usize,
+                        info & 0xff,
+                    )
+                };
+                // R_AARCH64_JUMP_SLOT=1026, R_X86_64_JUMP_SLOT=7, R_386_JMP_SLOT=7, R_ARM_JUMP_SLOT=22
+                if !matches!(rtype, 1026 | 7 | 22) {
+                    continue;
+                }
+                if let Some(sym_name) = dynsyms.get(&sym_idx) {
+                    out.push((slot, sym_name.clone()));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Frame starts declared by a mapped R5900 ABI2 .eh_frame section.
@@ -4861,17 +5355,28 @@ impl Image {
     }
 
     pub(crate) fn elf_dynamic_bytes(&self) -> Result<Option<(Vec<u8>, u8)>> {
-        let region = match self.elf_metadata.dynamic_regions.as_slice() {
+        self.read_elf_dynamic_region(&self.elf_metadata.dynamic_regions, 16)
+    }
+
+    pub(crate) fn elf_dynamic_bytes_32(&self) -> Result<Option<(Vec<u8>, u8)>> {
+        self.read_elf_dynamic_region(&self.elf_metadata.dynamic_regions_32, 8)
+    }
+
+    fn read_elf_dynamic_region(
+        &self,
+        regions: &[ElfMetadataRegion],
+        row_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, u8)>> {
+        let region = match regions {
             [] => return Ok(None),
             [region] => region,
             _ => bail!("multiple ELF dynamic regions"),
         };
-        const ROW_BYTES: usize = 16;
         const MAX_DYNAMIC_BYTES: u64 = 64 * 1024;
         if region.size > MAX_DYNAMIC_BYTES
             || region.size == 0
             || region.size > region.memory_size
-            || !region.size.is_multiple_of(ROW_BYTES as u64)
+            || !region.size.is_multiple_of(row_bytes as u64)
             || !self.has_file_mapping(region.address, region.size, Some(region.offset))
         {
             bail!("invalid or excessive ELF dynamic region");
@@ -10627,6 +11132,7 @@ fn parse_elf(file: &mut ImageInput) -> Result<(ImageInfo, ElfMetadata)> {
         let regions = match type_ {
             0x6474_e550 => Some(&mut elf_metadata.unwind_headers),
             2 if class == 2 => Some(&mut elf_metadata.dynamic_regions),
+            2 if arm32 => Some(&mut elf_metadata.dynamic_regions_32),
             _ => None,
         };
         elf_metadata.has_interpreter |= type_ == elf::PT_INTERP.0;
@@ -10888,6 +11394,217 @@ fn merge_instruction_ranges(
 fn add_encoded_offset(base: u64, bytes: &[u8], offset: usize, endian: u8) -> Result<u64> {
     base.checked_add_signed(i64::from(u32_at(bytes, offset, endian)? as i32))
         .context("ELF unwind index offset overflow")
+}
+
+fn read_endian_u16(bytes: &[u8], offset: usize, big: bool) -> u16 {
+    let pair = [bytes[offset], bytes[offset + 1]];
+    if big {
+        u16::from_be_bytes(pair)
+    } else {
+        u16::from_le_bytes(pair)
+    }
+}
+
+fn read_endian_u32(bytes: &[u8], offset: usize, big: bool) -> u32 {
+    let quad = [
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ];
+    if big {
+        u32::from_be_bytes(quad)
+    } else {
+        u32::from_le_bytes(quad)
+    }
+}
+
+fn read_endian_u64(bytes: &[u8], offset: usize, big: bool) -> u64 {
+    let oct: [u8; 8] = bytes[offset..offset + 8].try_into().unwrap_or([0; 8]);
+    if big {
+        u64::from_be_bytes(oct)
+    } else {
+        u64::from_le_bytes(oct)
+    }
+}
+
+fn skip_leb128(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut result = 0_u64;
+    let mut shift = 0_u32;
+    for _ in 0..10 {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        if shift < 64 {
+            result |= u64::from(byte & 0x7f) << shift;
+        }
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn eh_encoded_size(enc: u8, ptr_bytes: usize) -> Option<usize> {
+    if enc == 0xff {
+        return Some(0);
+    }
+    Some(match enc & 0x0f {
+        0x00 => ptr_bytes,
+        0x02 | 0x0a => 2,
+        0x03 | 0x0b => 4,
+        0x04 | 0x0c => 8,
+        _ => return None,
+    })
+}
+
+fn read_eh_pointer(
+    bytes: &[u8],
+    offset: usize,
+    enc: u8,
+    field_vaddr: u64,
+    section_vaddr: u64,
+    ptr_bytes: usize,
+    big: bool,
+) -> Option<(u64, usize)> {
+    let size = eh_encoded_size(enc, ptr_bytes)?;
+    if size == 0 || offset.checked_add(size)? > bytes.len() {
+        return None;
+    }
+    let fmt = enc & 0x0f;
+    let raw_signed: i64 = match (fmt, size) {
+        (0x00, 4) | (0x0b, 4) => read_endian_u32(bytes, offset, big) as i32 as i64,
+        (0x00, 8) | (0x04, 8) | (0x0c, 8) => read_endian_u64(bytes, offset, big) as i64,
+        (0x02, 2) => i64::from(read_endian_u16(bytes, offset, big)),
+        (0x0a, 2) => i64::from(read_endian_u16(bytes, offset, big) as i16),
+        (0x03, 4) => i64::from(read_endian_u32(bytes, offset, big)),
+        _ => return None,
+    };
+    let value = match enc & 0x70 {
+        0x00 => raw_signed as u64,
+        0x10 => field_vaddr.checked_add_signed(raw_signed)?,
+        0x30 => section_vaddr.checked_add_signed(raw_signed)?,
+        _ => return None,
+    };
+    Some((value, size))
+}
+
+fn parse_eh_cie_fde_encoding(body: &[u8], ptr_bytes: usize) -> Option<u8> {
+    // body starts right after record length: [cie_id: 4][version: 1][aug: cstr]...
+    let mut pos = 4;
+    let version = *body.get(pos)?;
+    pos += 1;
+    let aug_start = pos;
+    let nul = body[pos..].iter().position(|&b| b == 0)?;
+    let aug = &body[aug_start..aug_start + nul];
+    pos += nul + 1;
+    if version >= 4 {
+        pos = pos.checked_add(2)?; // address_size, segment_selector_size
+    }
+    skip_leb128(body, &mut pos)?; // code_alignment_factor
+    skip_leb128(body, &mut pos)?; // data_alignment_factor
+    if version == 1 {
+        pos = pos.checked_add(1)?;
+    } else {
+        skip_leb128(body, &mut pos)?;
+    }
+    let mut fde_enc = 0x00_u8;
+    if aug.first() == Some(&b'z') {
+        let aug_len = usize::try_from(skip_leb128(body, &mut pos)?).ok()?;
+        let aug_end = pos.checked_add(aug_len)?;
+        if aug_end > body.len() {
+            return None;
+        }
+        let mut ap = pos;
+        for &ch in &aug[1..] {
+            match ch {
+                b'L' => ap = ap.checked_add(1)?,
+                b'P' => {
+                    let penc = *body.get(ap)?;
+                    ap += 1;
+                    ap = ap.checked_add(eh_encoded_size(penc, ptr_bytes)?)?;
+                }
+                b'R' => {
+                    fde_enc = *body.get(ap)?;
+                    ap += 1;
+                }
+                b'S' | b'B' => {}
+                _ => break,
+            }
+            if ap > aug_end {
+                return None;
+            }
+        }
+    }
+    Some(fde_enc)
+}
+
+fn parse_eh_frame_fde_starts(
+    bytes: &[u8],
+    section_vaddr: u64,
+    ptr_bytes: usize,
+    big: bool,
+) -> Vec<u64> {
+    let mut starts = Vec::new();
+    let mut cies: BTreeMap<usize, u8> = BTreeMap::new();
+    let mut pos = 0_usize;
+    while pos + 4 <= bytes.len() {
+        let len = read_endian_u32(bytes, pos, big) as usize;
+        if len == 0 {
+            break;
+        }
+        let (body_start, record_end) = if len == 0xffff_ffff {
+            if pos + 12 > bytes.len() {
+                break;
+            }
+            let ext = usize::try_from(read_endian_u64(bytes, pos + 4, big)).unwrap_or(usize::MAX);
+            let Some(end) = pos.checked_add(12).and_then(|p| p.checked_add(ext)) else {
+                break;
+            };
+            (pos + 12, end)
+        } else {
+            let Some(end) = pos.checked_add(4).and_then(|p| p.checked_add(len)) else {
+                break;
+            };
+            (pos + 4, end)
+        };
+        if record_end > bytes.len() || body_start + 4 > record_end {
+            break;
+        }
+        let cie_id = read_endian_u32(bytes, body_start, big) as usize;
+        let body = &bytes[body_start..record_end];
+        if cie_id == 0 {
+            if let Some(enc) = parse_eh_cie_fde_encoding(body, ptr_bytes) {
+                cies.insert(pos, enc);
+            }
+        } else if let Some(cie_pos) = body_start.checked_sub(cie_id)
+            && let Some(&fde_enc) = cies.get(&cie_pos)
+            && let Some(field_vaddr) = section_vaddr.checked_add(body_start as u64 + 4)
+            && let Some((begin, sz)) = read_eh_pointer(
+                body,
+                4,
+                fde_enc,
+                field_vaddr,
+                section_vaddr,
+                ptr_bytes,
+                big,
+            )
+            && let Some((range, _)) = read_eh_pointer(
+                body,
+                4 + sz,
+                fde_enc & 0x0f,
+                field_vaddr + sz as u64,
+                section_vaddr,
+                ptr_bytes,
+                big,
+            )
+            && range > 0
+        {
+            starts.push(begin);
+        }
+        pos = record_end;
+    }
+    starts
 }
 
 fn validate_elf_overlaps(segments: &[Segment]) -> Result<()> {
@@ -12718,6 +13435,64 @@ mod tests {
                 .to_string()
                 .contains("file size exceeds its memory size")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn elf_relative_relocations_decodes_dt_relr_and_android_relr() -> Result<()> {
+        use object::elf::{EM_AARCH64, ET_DYN, PF_R, PT_DYNAMIC, PT_LOAD};
+
+        for (tag_addr, tag_size) in [(36_u64, 35_u64), (0x6fff_e000_u64, 0x6fff_e001_u64)] {
+            let mut bytes = vec![0_u8; 0x300];
+            bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            bytes[16..18].copy_from_slice(&ET_DYN.0.to_le_bytes());
+            bytes[18..20].copy_from_slice(&EM_AARCH64.0.to_le_bytes());
+            bytes[20..24].copy_from_slice(&1_u32.to_le_bytes());
+            bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+            bytes[52..54].copy_from_slice(&64_u16.to_le_bytes());
+            bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+            bytes[56..58].copy_from_slice(&2_u16.to_le_bytes());
+            for (start, ty, offset, size) in
+                [(64, PT_LOAD, 0_u64, 0x300_u64), (120, PT_DYNAMIC, 0xc0, 64)]
+            {
+                bytes[start..start + 4].copy_from_slice(&ty.0.to_le_bytes());
+                bytes[start + 4..start + 8].copy_from_slice(&PF_R.0.to_le_bytes());
+                bytes[start + 8..start + 16].copy_from_slice(&offset.to_le_bytes());
+                bytes[start + 16..start + 24].copy_from_slice(&(0x1000 + offset).to_le_bytes());
+                bytes[start + 32..start + 40].copy_from_slice(&size.to_le_bytes());
+                bytes[start + 40..start + 48].copy_from_slice(&size.to_le_bytes());
+            }
+            // Dynamic table at 0xc0: RELR table at 0x1100 (offset 0x100), size 16.
+            for (row, (tag, value)) in [(tag_addr, 0x1100_u64), (tag_size, 16), (0, 0)]
+                .into_iter()
+                .enumerate()
+            {
+                let at = 0xc0 + 16 * row;
+                bytes[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+                bytes[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+            }
+            // RELR entries at 0x100 (vaddr 0x1100):
+            // 1) even address 0x1200 -> slot 0x1200, base = 0x1208
+            // 2) bitmap 0b1011 (bits 0 and 1 -> 0x1208 and 0x1218) shifted by 1 => (0b101 << 1) | 1 = 0b1011
+            bytes[0x100..0x108].copy_from_slice(&0x1200_u64.to_le_bytes());
+            bytes[0x108..0x110].copy_from_slice(&0b1011_u64.to_le_bytes());
+            // Target addends stored in the slots at offset 0x200 (0x1200), 0x208 (0x1208), 0x218 (0x1218).
+            bytes[0x200..0x208].copy_from_slice(&0x1040_u64.to_le_bytes());
+            bytes[0x208..0x210].copy_from_slice(&0x1080_u64.to_le_bytes());
+            bytes[0x218..0x220].copy_from_slice(&0x10c0_u64.to_le_bytes());
+
+            let image = Image::open_snapshot_bytes(Path::new("relr.elf"), Arc::from(&bytes[..]))?;
+            let (rels, cut) = image.elf_relative_relocations(100)?;
+            assert!(!cut);
+            assert_eq!(
+                rels,
+                vec![(0x1200, 0x1040), (0x1208, 0x1080), (0x1218, 0x10c0)]
+            );
+
+            let (limited, cut_limit) = image.elf_relative_relocations(2)?;
+            assert!(cut_limit);
+            assert_eq!(limited, vec![(0x1200, 0x1040), (0x1208, 0x1080)]);
+        }
         Ok(())
     }
 }

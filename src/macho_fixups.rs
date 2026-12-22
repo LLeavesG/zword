@@ -433,10 +433,15 @@ pub struct FixupSection {
     pub size: u64,
     /// The section's `flags` field (type and attributes).
     pub flags: u32,
+    /// Whether the containing segment carries `SG_READ_ONLY` (`0x10`).
+    pub segment_read_only: bool,
 }
 
 /// `S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS`.
 const SECTION_INSTRUCTIONS: u32 = 0x8000_0000 | 0x0000_0400;
+/// `SG_READ_ONLY`: Mach-O segment flag marking `__DATA_CONST` as read-only
+/// after dyld applies fixups.
+const SG_READ_ONLY: u32 = 0x10;
 
 impl FixupTable {
     fn empty(status: FixupStatus) -> Self {
@@ -617,6 +622,7 @@ struct SectionCommand {
     size: u64,
     offset: u32,
     flags: u32,
+    segment_read_only: bool,
 }
 
 /// What the load commands say about fixups.
@@ -725,6 +731,7 @@ pub(crate) fn decode_with_read_budget(
             address: section.addr,
             size: section.size,
             flags: section.flags,
+            segment_read_only: section.segment_read_only,
         })
         .collect();
     table.image_base = image_base(&commands.segments);
@@ -1051,6 +1058,7 @@ fn read_commands(source: &Source<'_>) -> Result<Commands> {
                     }
                 };
                 let step = if wide { 8 } else { 4 };
+                let flags = u32_at(body, fields - 4).unwrap_or(0);
                 let segment = SegmentCommand {
                     name: fixed_name(&body[8..24]),
                     vmaddr: word(24),
@@ -1058,6 +1066,7 @@ fn read_commands(source: &Source<'_>) -> Result<Commands> {
                     fileoff: word(24 + 2 * step),
                     filesize: word(24 + 3 * step),
                 };
+                let segment_read_only = flags & SG_READ_ONLY != 0;
                 let nsects = u32_at(body, fields - 8).unwrap_or(0) as usize;
                 ensure!(
                     nsects
@@ -1088,6 +1097,7 @@ fn read_commands(source: &Source<'_>) -> Result<Commands> {
                         size: field(32 + step),
                         offset: u32_at(section, 32 + 2 * step).unwrap_or(0),
                         flags: u32_at(section, 48 + 2 * step).unwrap_or(0),
+                        segment_read_only,
                     });
                 }
                 commands.segments.push(segment);
@@ -2413,5 +2423,62 @@ mod tests {
         assert!(image.read_static_dispatch_table(in_code, 8).is_err());
         drop(image);
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn fixup_section_tracks_sg_read_only_flag() {
+        let mut bytes = vec![0u8; 4096];
+        // Mach-O 64 header (MH_MAGIC_64, CPU_TYPE_ARM64, ncmds = 2, sizeofcmds = 2 * 152)
+        bytes[0..4].copy_from_slice(&0xfeed_facf_u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0x0100_000c_u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&6_u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&2_u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&(2_u32 * 152).to_le_bytes());
+
+        let write_seg_sect = |buf: &mut [u8], seg: &[u8], sect: &[u8], vm: u64, flags: u32| {
+            buf[0..4].copy_from_slice(&0x19_u32.to_le_bytes()); // LC_SEGMENT_64
+            buf[4..8].copy_from_slice(&152_u32.to_le_bytes());
+            buf[8..8 + seg.len()].copy_from_slice(seg);
+            buf[24..32].copy_from_slice(&vm.to_le_bytes());
+            buf[32..40].copy_from_slice(&0x1000_u64.to_le_bytes());
+            buf[56..60].copy_from_slice(&3_u32.to_le_bytes()); // maxprot
+            buf[60..64].copy_from_slice(&3_u32.to_le_bytes()); // initprot
+            buf[64..68].copy_from_slice(&1_u32.to_le_bytes()); // nsects
+            buf[68..72].copy_from_slice(&flags.to_le_bytes());
+
+            let s = &mut buf[72..152];
+            s[0..sect.len()].copy_from_slice(sect);
+            s[16..16 + seg.len()].copy_from_slice(seg);
+            s[32..40].copy_from_slice(&vm.to_le_bytes());
+            s[40..48].copy_from_slice(&0x100_u64.to_le_bytes());
+        };
+        write_seg_sect(
+            &mut bytes[32..32 + 152],
+            b"__DATA_CONST",
+            b"__const",
+            0x1_0000_4000,
+            super::SG_READ_ONLY,
+        );
+        write_seg_sect(
+            &mut bytes[32 + 152..32 + 304],
+            b"__DATA",
+            b"__data",
+            0x1_0000_8000,
+            0,
+        );
+
+        let table = super::decode_bytes(&bytes);
+        let const_sect = table
+            .sections
+            .iter()
+            .find(|s| s.segment == "__DATA_CONST" && s.name == "__const")
+            .expect("__DATA_CONST,__const");
+        assert!(const_sect.segment_read_only);
+        let data_sect = table
+            .sections
+            .iter()
+            .find(|s| s.segment == "__DATA" && s.name == "__data")
+            .expect("__DATA,__data");
+        assert!(!data_sect.segment_read_only);
     }
 }

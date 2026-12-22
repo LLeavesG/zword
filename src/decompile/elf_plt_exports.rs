@@ -30,20 +30,47 @@ pub(crate) struct ElfPltExports<'a> {
     inner: &'a dyn CalleeSource,
     /// `(stub, symbol)` in stub order.
     stubs: Vec<(u64, String)>,
+    /// Also consult `CalleeSource::arm32_plt_name` (`PassSet::NATIVE_CLEANUPS`
+    /// on ARM32 ELF).
+    arm32_plt: bool,
 }
 
 impl<'a> ElfPltExports<'a> {
     /// The wrapper, for a graph with evidence of such stubs.
+    #[cfg(test)]
     pub(crate) fn for_graph(graph: &FunctionGraph, inner: &'a dyn CalleeSource) -> Option<Self> {
+        Self::for_graph_demangled(graph, inner, false)
+    }
+
+    /// As [`Self::for_graph`], demangling C++ ELF export names into readable
+    /// identifiers and enabling ARM32 `.plt` stub resolution when `demangle`
+    /// is true (`PassSet::NATIVE_CLEANUPS`).
+    pub(crate) fn for_graph_demangled(
+        graph: &FunctionGraph,
+        inner: &'a dyn CalleeSource,
+        demangle: bool,
+    ) -> Option<Self> {
         let mut stubs: Vec<(u64, String)> = graph
             .warnings
             .iter()
             .filter_map(|warning| crate::analysis::parse_plt_export(warning))
-            .map(|export| (export.stub, export.name.to_owned()))
+            .map(|export| {
+                let name = if demangle {
+                    super::callees::display_name(export.name, &graph.format)
+                } else {
+                    export.name.to_owned()
+                };
+                (export.stub, name)
+            })
             .collect();
         stubs.sort();
         stubs.dedup_by_key(|stub| stub.0);
-        (!stubs.is_empty()).then_some(Self { inner, stubs })
+        let arm32_plt = demangle && graph.format == "elf" && graph.architecture == "arm";
+        (!stubs.is_empty() || arm32_plt).then_some(Self {
+            inner,
+            stubs,
+            arm32_plt,
+        })
     }
 
     /// The symbol of the stub at `address`, when the inner source gives
@@ -58,6 +85,16 @@ impl<'a> ElfPltExports<'a> {
         }
         Some(&self.stubs[index].1)
     }
+
+    fn arm32_stub(&self, address: u64) -> Option<String> {
+        if !self.arm32_plt
+            || self.inner.name(address).is_some()
+            || self.inner.inferred_name(address).is_some()
+        {
+            return None;
+        }
+        self.inner.arm32_plt_name(address)
+    }
 }
 
 impl CalleeSource for ElfPltExports<'_> {
@@ -69,6 +106,7 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner
             .name(address)
             .or_else(|| self.export(address).map(str::to_owned))
+            .or_else(|| self.arm32_stub(address))
     }
 
     fn inferred_name(&self, address: u64) -> Option<String> {
@@ -77,6 +115,10 @@ impl CalleeSource for ElfPltExports<'_> {
 
     fn slot_name(&self, slot: u64) -> Option<String> {
         self.inner.slot_name(slot)
+    }
+
+    fn arm32_plt_name(&self, address: u64) -> Option<String> {
+        self.inner.arm32_plt_name(address)
     }
 
     fn guard_dispatch_start(&self, address: u64) -> bool {
@@ -93,6 +135,10 @@ impl CalleeSource for ElfPltExports<'_> {
 
     fn darwin_stack_check_slot(&self, slot: u64) -> bool {
         self.inner.darwin_stack_check_slot(slot)
+    }
+
+    fn plain_darwin_stack_check_slot(&self, slot: u64) -> bool {
+        self.inner.plain_darwin_stack_check_slot(slot)
     }
 
     fn name_evidence(&self, address: u64) -> Option<String> {
@@ -132,6 +178,7 @@ impl CalleeSource for ElfPltExports<'_> {
         self.inner
             .start(address)
             .or_else(|| self.export(address).map(|_| Start::Function))
+            .or_else(|| self.arm32_stub(address).map(|_| Start::Function))
     }
 
     fn called_start(&self, address: u64, mode: crate::arm32::ArmMode) -> bool {
@@ -522,5 +569,34 @@ mod tests {
                 None => assert!(!answers),
             }
         }
+    }
+
+    #[test]
+    fn plt_export_names_demangle_only_when_requested() {
+        let mut g = graph(&[
+            "plt export: stub 0x1060 jumps through slot 0x4008, bound to the symbol _ZN9ReportApi10ExecuteSqlEPKcS1_, which this image defines at 0x2000; the call is a call to the symbol",
+        ]);
+        g.architecture = "aarch64".to_owned();
+        let raw = ElfPltExports::for_graph_demangled(&g, &NoCallees, false).expect("raw");
+        assert_eq!(raw.name(0x1060).as_deref(), Some("_ZN9ReportApi10ExecuteSqlEPKcS1_"));
+        let dem = ElfPltExports::for_graph_demangled(&g, &NoCallees, true).expect("demangled");
+        assert_eq!(dem.name(0x1060).as_deref(), Some("ReportApi::ExecuteSql"));
+    }
+
+    struct Arm32Stub;
+    impl CalleeSource for Arm32Stub {
+        fn arm32_plt_name(&self, address: u64) -> Option<String> {
+            (address == 0xc770).then(|| "srtp_crypto_alloc".to_owned())
+        }
+    }
+
+    #[test]
+    fn arm32_plt_names_gate_on_native_cleanups() {
+        let mut g = graph(&[]);
+        g.architecture = "arm".to_owned();
+        assert!(ElfPltExports::for_graph_demangled(&g, &Arm32Stub, false).is_none());
+        let wrapped = ElfPltExports::for_graph_demangled(&g, &Arm32Stub, true).expect("wrapped");
+        assert_eq!(wrapped.name(0xc770).as_deref(), Some("srtp_crypto_alloc"));
+        assert_eq!(wrapped.start(0xc770), Some(Start::Function));
     }
 }

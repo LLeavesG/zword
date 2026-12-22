@@ -51,7 +51,7 @@ use super::emit::{self, Node, Tree, VarIx};
 use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId, VarId};
 use crate::ir::BinaryOp;
 pub use argument_slots::{ArgumentInputs, ArgumentSlot};
-pub use frame::{FrameInputs, Named, Place};
+pub use frame::{FrameArray, FrameInputs, Named, Place, ZeroPiece};
 pub use propagated::{
     CODE_POINTER_TYPE, PropagateInputs, STRING_TYPE, function_designator, is_string_constant,
     string_choice,
@@ -192,15 +192,23 @@ pub struct Inferred {
     /// The address values of their field accesses: the slot and the
     /// field's offset in the object.
     pub object_at: HashMap<ValueId, (usize, u64)>,
-    /// The use-types layer: stores of 0 that write several fields or
-    /// objects of the frame (`frame::split_zero_stores`), by store, with
-    /// what each piece is printed as: a taken slot, or a field of an
-    /// object (`local_110 = local_10c = 0;`).
-    pub zero_stores: HashMap<ValueId, Vec<(usize, Option<StructField>)>>,
+    /// The frame-arrays layer: homogeneous aligned escaping frame objects
+    /// (`frame::frame_array`), by slot, with element width and count.
+    pub frame_arrays: HashMap<usize, FrameArray>,
+    /// The address values of their element accesses: the slot and the
+    /// element index.
+    pub array_elem_at: HashMap<ValueId, (usize, u64)>,
+    /// The use-types layer: stores of 0 that write several fields, array
+    /// elements, or objects of the frame (`frame::split_zero_stores`), by
+    /// store, with what each piece is printed as (`local_110 = local_10c = 0;`).
+    pub zero_stores: HashMap<ValueId, Vec<(usize, ZeroPiece)>>,
     /// The use-types layer: frame addresses inside an object that a
     /// prototype sizes, which the function lets go of, with the field
     /// that starts there (`&local_b8.field_20`).
     pub inner_fields: HashMap<ValueId, StructField>,
+    /// The frame-arrays layer: frame addresses inside a frame array that
+    /// the function lets go of, with the element index (`&local_400[2]`).
+    pub inner_array_elems: HashMap<ValueId, u64>,
     /// The slot-types layer: the named slots declared with a library
     /// pointer type (`library_types::Rendered::library_slot`), by slot.
     pub library_slots: IdMap<usize, super::library_types::LibrarySlot>,

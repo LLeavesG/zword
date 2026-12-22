@@ -760,10 +760,14 @@ pub struct CalleeNames {
     slots: HashMap<u64, Entry>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
+    plain_darwin_stack_checks: BTreeSet<u64>,
     /// Objective-C selector-reference slots and their selectors.
     objc_selectors: HashMap<u64, Box<str>>,
     /// Objective-C class- and super-reference slots and the class named.
     objc_classes: HashMap<u64, Box<str>>,
+    /// Objective-C `__objc_ivar` (`OBJC_IVAR___Class_ivar`) and `__objc_classrefs`
+    /// (`OBJC_CLASS___Class`) metadata slot names (`PassSet::NATIVE_CLEANUPS`).
+    objc_data_names: HashMap<u64, Box<str>>,
     /// A table was unreadable or a bound was reached: a missing name is
     /// then not evidence that the target has none.
     pub partial: bool,
@@ -850,10 +854,24 @@ pub struct CalleeNames {
     /// (`LiteralSource::import_pointer`). Only the use-types layer reads
     /// them; earlier rows keep the text they printed.
     import_pointers: HashMap<u64, super::literals::ImportPointer>,
+    /// Read-only `__DATA_CONST,__const` pointer slots whose unauthenticated
+    /// rebase fixup targets a verified `__cfstring` entry
+    /// (`LiteralSource::const_cf_string_slot`). Only `OBJC_STUB_ARGUMENTS`
+    /// reads them.
+    const_cf_string_slots: HashMap<u64, (u64, Vec<u8>)>,
+    /// Import slots of an ELF image bound by `GLOB_DAT` to defined `STT_OBJECT`
+    /// globals (`PassSet::NATIVE_CLEANUPS` / `LiteralSource::elf_data_pointer`).
+    elf_data_pointers: HashMap<u64, super::literals::ImportPointer>,
+    /// ARM32 ELF `.plt` stub names (imports and defined exports), exposed only
+    /// under `PassSet::NATIVE_CLEANUPS`.
+    arm32_plt_names: HashMap<u64, Box<str>>,
     /// The image's constant data (`LiteralSource::read_only_value`). Only
     /// the use-types layer reads it.
     constant_data: ConstantData,
 }
+
+/// Read-only `__DATA_CONST,__const` CFString pointer slots kept per image.
+const MAX_CONST_CF_STRING_SLOTS: usize = 1 << 16;
 
 /// Bytes of constant data kept per image.
 const MAX_CONSTANT_DATA_BYTES: usize = 4 * 1024 * 1024;
@@ -916,18 +934,24 @@ impl ConstantData {
 /// none), and an encrypted image's file bytes are not what runs.
 fn macho_layer_facts(
     image: &Image,
-) -> (HashMap<u64, super::literals::ImportPointer>, ConstantData) {
+    address_book: &super::names::AddressBook,
+) -> (
+    HashMap<u64, super::literals::ImportPointer>,
+    HashMap<u64, (u64, Vec<u8>)>,
+    ConstantData,
+) {
     use crate::macho_fixups::{FixupStatus, FixupTarget};
     let mut pointers = HashMap::new();
+    let mut cf_string_slots = HashMap::new();
     let mut data = ConstantData::default();
     if image.info.encryption.is_some() {
-        return (pointers, data);
+        return (pointers, cf_string_slots, data);
     }
     let Some(fixups) = image.macho_fixups() else {
-        return (pointers, data);
+        return (pointers, cf_string_slots, data);
     };
     if !matches!(fixups.status, FixupStatus::Complete | FixupStatus::Absent) {
-        return (pointers, data);
+        return (pointers, cf_string_slots, data);
     }
     let range = |section: &crate::macho_fixups::FixupSection| {
         Some(section.address..section.address.checked_add(section.size)?)
@@ -978,6 +1002,31 @@ fn macho_layer_facts(
     }
     let mut kept = 0_usize;
     for section in &fixups.sections {
+        if section.segment == "__DATA_CONST"
+            && section.segment_read_only
+            && section.name == "__const"
+            && section.flags & 0xff == S_REGULAR
+            && let Some(range) = range(section)
+        {
+            for fixup in fixups.overlapping(range.clone()) {
+                let FixupTarget::Rebase { target, high8: 0 } = fixup.target else {
+                    continue;
+                };
+                if fixup.width != 8
+                    || fixup.auth.is_some()
+                    || !range.contains(&fixup.location)
+                    || !(fixup.location - range.start).is_multiple_of(8)
+                {
+                    continue;
+                }
+                if cf_string_slots.len() >= MAX_CONST_CF_STRING_SLOTS {
+                    break;
+                }
+                if let Some(characters) = address_book.cf_string(target) {
+                    cf_string_slots.insert(fixup.location, (target, characters.to_vec()));
+                }
+            }
+        }
         if section.segment != "__TEXT"
             || !(section.name == "__const" || section.name.starts_with("__literal"))
             || !matches!(
@@ -1037,7 +1086,7 @@ fn macho_layer_facts(
             .collect();
         data.image.sort_unstable();
     }
-    (pointers, data)
+    (pointers, cf_string_slots, data)
 }
 
 /// Rows of the image's runtime function tables read for
@@ -1639,7 +1688,7 @@ impl CalleeNames {
         }
         // Objective-C metadata names method IMPs and msgSend stubs that a
         // symbol table does not, and maps selector references.
-        let (selectors, classes) = builder.objc(image);
+        let (selectors, classes, objc_data_names) = builder.objc(image);
         let strings = match tables {
             Some(tables) if image.go_call_index().is_none() => {
                 // The sections stay in the verified capture the handle
@@ -1666,6 +1715,7 @@ impl CalleeNames {
         names.power_local_entries(image);
         names.objc_selectors = selectors;
         names.objc_classes = classes;
+        names.objc_data_names = objc_data_names;
         names.strings = strings;
         names.log_strings = log_strings;
         names.dyld = image.dyld_cache_view().cloned().map(DyldView);
@@ -1680,7 +1730,22 @@ impl CalleeNames {
         };
         names.address_book = super::names::AddressBook::build(image, &cf_strings, &data_sections);
         if image.info.format == "macho" && tables.is_some() {
-            (names.import_pointers, names.constant_data) = macho_layer_facts(image);
+            (
+                names.import_pointers,
+                names.const_cf_string_slots,
+                names.constant_data,
+            ) = macho_layer_facts(image, &names.address_book);
+        } else if image.info.format == "elf" && tables.is_some() {
+            for (slot, raw) in image.elf_data_slot_definitions() {
+                names.elf_data_pointers.insert(
+                    slot,
+                    super::literals::ImportPointer {
+                        name: display_name(&raw, "elf"),
+                        raw,
+                        library: None,
+                    },
+                );
+            }
         }
         names.forwarded_entry = names
             .entry_signature
@@ -1960,8 +2025,18 @@ impl CalleeSource for CalleeNames {
         self.slots.get(&slot).map(|entry| entry.name().to_string())
     }
 
+    fn arm32_plt_name(&self, address: u64) -> Option<String> {
+        self.arm32_plt_names
+            .get(&address)
+            .map(|name| name.to_string())
+    }
+
     fn darwin_stack_check_slot(&self, slot: u64) -> bool {
         self.darwin_stack_checks.contains(&slot)
+    }
+
+    fn plain_darwin_stack_check_slot(&self, slot: u64) -> bool {
+        self.plain_darwin_stack_checks.contains(&slot)
     }
 
     fn guard_dispatch_start(&self, address: u64) -> bool {
@@ -2537,8 +2612,24 @@ impl super::literals::LiteralSource for CalleeNames {
         self.import_pointers.get(&slot)
     }
 
+    fn elf_data_pointer(&self, slot: u64) -> Option<&super::literals::ImportPointer> {
+        self.elf_data_pointers.get(&slot)
+    }
+
+    fn const_cf_string_slot(&self, slot: u64) -> Option<(u64, &[u8])> {
+        self.const_cf_string_slots
+            .get(&slot)
+            .map(|(target, chars)| (*target, chars.as_slice()))
+    }
+
     fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
         self.constant_data.value(address, bits)
+    }
+
+    fn objc_data_name(&self, address: u64) -> Option<String> {
+        self.objc_data_names
+            .get(&address)
+            .map(|name| name.to_string())
     }
 }
 
@@ -3108,6 +3199,47 @@ pub fn aarch64_stub_entries(base: u64, bytes: &[u8]) -> Vec<(u64, u64)> {
     found
 }
 
+/// `(entry, slot)` of every ARM32 ELF `.plt` stub in `bytes` (read at `base`,
+/// a multiple of four): `add ip, pc, #imm12`, `add ip, ip, #imm12`, and
+/// `ldr pc, [ip, #+/-imm12][!]`, plus an optional preceding Thumb `bx pc; nop`
+/// veneer (`0x46c0_4778`).
+pub fn arm32_stub_entries(base: u64, bytes: &[u8]) -> Vec<(u64, u64)> {
+    let word = |index: usize| {
+        bytes
+            .get(index * 4..index * 4 + 4)
+            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let mut found = Vec::new();
+    for index in 0..bytes.len() / 4 {
+        let (Some(w0), Some(w1), Some(w2)) = (word(index), word(index + 1), word(index + 2))
+        else {
+            break;
+        };
+        if w0 & 0xffff_f000 != 0xe28f_c000
+            || w1 & 0xffff_f000 != 0xe28c_c000
+            || w2 & 0xff5f_f000 != 0xe51c_f000
+        {
+            continue;
+        }
+        let here = base + 4 * index as u64;
+        let imm0 = (w0 & 0xff).rotate_right(2 * ((w0 >> 8) & 0xf));
+        let imm1 = (w1 & 0xff).rotate_right(2 * ((w1 >> 8) & 0xf));
+        let off = w2 & 0xfff;
+        let ip = (here as u32).wrapping_add(8).wrapping_add(imm0).wrapping_add(imm1);
+        let slot32 = if w2 & 0x0080_0000 != 0 {
+            ip.wrapping_add(off)
+        } else {
+            ip.wrapping_sub(off)
+        };
+        let slot = u64::from(slot32);
+        found.push((here, slot));
+        if index > 0 && word(index - 1) == Some(0x46c0_4778) {
+            found.push((here - 4, slot));
+        }
+    }
+    found
+}
+
 /// The exact arm64e __auth_stubs form using the fixup slot as the modifier.
 fn objc_arc_auth_stub_slot(address: u64, bytes: &[u8]) -> Option<u64> {
     let bytes: &[u8; 16] = bytes.try_into().ok()?;
@@ -3183,6 +3315,35 @@ fn darwin_stack_check_slots(
         .iter()
         .filter(|&&(slot, name, library)| {
             stack_check(name, library) && darwin_stack_check::exact_system_binding(fixups, slot)
+        })
+        .map(|&(slot, ..)| slot)
+        .collect()
+}
+
+fn plain_darwin_stack_check_slots(
+    image: &Image,
+    fixups: &crate::macho_fixups::FixupTable,
+    bindings: &[(u64, &str, Option<&str>)],
+) -> Vec<u64> {
+    let stack_check = |name: &str, library: Option<&str>| {
+        name == darwin_stack_check::SYMBOL && library == Some(darwin_stack_check::LIBSYSTEM)
+    };
+    let check_stack = image.info.encryption.is_none()
+        && image.info.architecture == "aarch64"
+        && bindings
+            .iter()
+            .any(|&(_, name, library)| stack_check(name, library))
+        && image
+            .read_mapped_bytes(fixups.image_base, 28)
+            .is_ok_and(|header| darwin_stack_check::valid_plain_arm64_header(&header.bytes));
+    if !check_stack {
+        return Vec::new();
+    }
+    bindings
+        .iter()
+        .filter(|&&(slot, name, library)| {
+            stack_check(name, library)
+                && darwin_stack_check::exact_plain_system_binding(fixups, slot)
         })
         .map(|&(slot, ..)| slot)
         .collect()
@@ -3340,6 +3501,7 @@ struct Builder {
     slots: Vec<(u64, String, Option<String>)>,
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
+    plain_darwin_stack_checks: BTreeSet<u64>,
     /// PE exports with an ordinal and no name, until the image's own name
     /// is read.
     ordinal_exports: Vec<(u64, u32)>,
@@ -3370,6 +3532,8 @@ struct Builder {
     pe32_thunks: Vec<(u64, calls::Pe32ImportThunk)>,
     /// Recognised Microsoft x64 run-time routines, by address.
     msvc_x64_helpers: Vec<(u64, calls::MsvcX64Helper)>,
+    /// ARM32 ELF `.plt` stub names `(entry, display_name)` for `NATIVE_CLEANUPS`.
+    arm32_plt_names: Vec<(u64, Box<str>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -3505,7 +3669,14 @@ impl Builder {
     /// Function names and selector references from Objective-C metadata.
     /// Symbol-table names keep precedence over these.
     #[allow(clippy::type_complexity)]
-    fn objc(&mut self, image: &Image) -> (HashMap<u64, Box<str>>, HashMap<u64, Box<str>>) {
+    fn objc(
+        &mut self,
+        image: &Image,
+    ) -> (
+        HashMap<u64, Box<str>>,
+        HashMap<u64, Box<str>>,
+        HashMap<u64, Box<str>>,
+    ) {
         if self.format != "macho" {
             return Default::default();
         }
@@ -3514,6 +3685,31 @@ impl Builder {
                 for (address, name, _) in md.named_functions() {
                     self.candidates
                         .push((address, NameSource::ObjcMetadata, name, None));
+                }
+                let mut objc_data_names: HashMap<u64, Box<str>> = HashMap::new();
+                for class in &md.objc.classes {
+                    let Some(class_name) = class.name.as_deref() else {
+                        continue;
+                    };
+                    let class_ident = c_identifier(class_name);
+                    for ivar in &class.ivars {
+                        if let Some(slot) = ivar.offset_slot {
+                            objc_data_names.insert(
+                                slot,
+                                format!("OBJC_IVAR___{class_ident}_{}", c_identifier(&ivar.name))
+                                    .into_boxed_str(),
+                            );
+                        }
+                    }
+                }
+                for row in md.objc.classrefs.iter().chain(&md.objc.superrefs) {
+                    if let Some(class_name) = row.target.name() {
+                        objc_data_names
+                            .entry(row.slot)
+                            .or_insert_with(|| {
+                                format!("OBJC_CLASS___{}", c_identifier(class_name)).into_boxed_str()
+                            });
+                    }
                 }
                 let mut classes: HashMap<u64, Box<str>> = md
                     .objc
@@ -3544,7 +3740,7 @@ impl Builder {
                             .or_insert(selector.clone().into_boxed_str());
                     }
                 }
-                (selectors, classes)
+                (selectors, classes, objc_data_names)
             }
             Ok(None) => Default::default(),
             Err(error) => {
@@ -4406,6 +4602,8 @@ impl Builder {
                 let bindings = crate::macho_fixups::bound_slots(&fixups, MAX_BINDINGS);
                 self.darwin_stack_checks
                     .extend(darwin_stack_check_slots(image, &fixups, &bindings));
+                self.plain_darwin_stack_checks
+                    .extend(plain_darwin_stack_check_slots(image, &fixups, &bindings));
                 for (slot, name, library) in bindings {
                     self.slots
                         .push((slot, name.to_owned(), library.map(str::to_owned)));
@@ -4530,12 +4728,25 @@ impl Builder {
     /// PLT entries: the first jump of an entry in `.plt`, `.plt.sec` or
     /// `.plt.got` goes through the slot its relocation names.
     fn elf_stubs(&mut self, image: &Image, root: &Path, snapshot: &Path) {
-        let named: HashMap<u64, String> = self
+        let mut named: HashMap<u64, String> = self
             .slots
             .iter()
             .map(|(slot, name, _)| (*slot, name.clone()))
             .collect();
-        if named.is_empty() {
+        let arm32_elf = image.is_arm32_elf();
+        let mut arm32_named: HashMap<u64, String> = HashMap::new();
+        if arm32_elf {
+            for (slot, bound) in image.arm32_elf_import_slots() {
+                if let Some((name, _)) = bound.name {
+                    arm32_named.insert(slot, name);
+                }
+            }
+            for (slot, name) in &named {
+                arm32_named.entry(*slot).or_insert_with(|| name.clone());
+            }
+            named.clear();
+        }
+        if named.is_empty() && arm32_named.is_empty() {
             return;
         }
         let Ok(crate::nav_format::Opened::Image(mut source, _)) =
@@ -4576,6 +4787,8 @@ impl Builder {
                             crate::riscv::plt_entry_slot(here, &bytes[offset..])
                                 .map(|slot| (here, slot))
                         }));
+                    } else if arm32_elf {
+                        found.extend(arm32_stub_entries(base, bytes));
                     }
                 },
             );
@@ -4583,6 +4796,16 @@ impl Builder {
                 self.warn("PLT sections were scanned partially".to_owned());
                 break;
             }
+        }
+        if arm32_elf {
+            let format = &self.format;
+            for (entry, slot) in found {
+                if let Some(name) = arm32_named.get(&slot) {
+                    self.arm32_plt_names
+                        .push((entry, display_name(name, format).into_boxed_str()));
+                }
+            }
+            return;
         }
         for (entry, slot) in found {
             if let Some(name) = named.get(&slot) {
@@ -4604,18 +4827,22 @@ impl Builder {
     /// Keep the stack-check slots that no other row names otherwise. Reads
     /// every row of a slot: `slots` is sorted and not yet deduplicated.
     fn keep_exact_darwin_stack_checks(&mut self) {
-        self.darwin_stack_checks.retain(|slot| {
-            let index = self.slots.partition_point(|row| row.0 < *slot);
-            self.slots[index..]
-                .iter()
-                .take_while(|row| row.0 == *slot)
-                .all(|(_, name, library)| {
-                    name == darwin_stack_check::SYMBOL
-                        && library
-                            .as_deref()
-                            .is_none_or(|library| library == darwin_stack_check::LIBSYSTEM)
-                })
-        });
+        let filter_set = |set: &mut BTreeSet<u64>, slots: &[(u64, String, Option<String>)]| {
+            set.retain(|slot| {
+                let index = slots.partition_point(|row| row.0 < *slot);
+                slots[index..]
+                    .iter()
+                    .take_while(|row| row.0 == *slot)
+                    .all(|(_, name, library)| {
+                        name == darwin_stack_check::SYMBOL
+                            && library
+                                .as_deref()
+                                .is_none_or(|library| library == darwin_stack_check::LIBSYSTEM)
+                    })
+            });
+        };
+        filter_set(&mut self.darwin_stack_checks, &self.slots);
+        filter_set(&mut self.plain_darwin_stack_checks, &self.slots);
     }
 
     /// The profile-selection answers of the rows read, as [`Self::finish`]
@@ -4642,6 +4869,7 @@ impl Builder {
         ProfileCallees {
             objc_arc_registers,
             darwin_stack_checks: self.darwin_stack_checks,
+            plain_darwin_stack_checks: self.plain_darwin_stack_checks,
         }
     }
 
@@ -4751,8 +4979,10 @@ impl Builder {
             slots,
             objc_arc_registers: self.objc_arc_registers,
             darwin_stack_checks: self.darwin_stack_checks,
+            plain_darwin_stack_checks: self.plain_darwin_stack_checks,
             objc_selectors: HashMap::new(),
             objc_classes: HashMap::new(),
+            objc_data_names: HashMap::new(),
             partial: self.partial,
             warnings: self.warnings,
             reads: None,
@@ -4781,6 +5011,9 @@ impl Builder {
             runtime_starts: Vec::new(),
             address_book: super::names::AddressBook::default(),
             import_pointers: HashMap::new(),
+            elf_data_pointers: HashMap::new(),
+            arm32_plt_names: self.arm32_plt_names.into_iter().collect(),
+            const_cf_string_slots: HashMap::new(),
             constant_data: ConstantData::default(),
         }
     }
@@ -5018,6 +5251,7 @@ pub fn for_binary(root: &Path, binary_id: &str, image: Option<&Image>) -> Arc<Ca
 pub(crate) struct ProfileCallees {
     objc_arc_registers: HashMap<u64, ObjcArcRegister>,
     darwin_stack_checks: BTreeSet<u64>,
+    plain_darwin_stack_checks: BTreeSet<u64>,
 }
 
 impl ProfileCallees {
@@ -5037,6 +5271,10 @@ impl ProfileCallees {
 impl CalleeSource for ProfileCallees {
     fn darwin_stack_check_slot(&self, slot: u64) -> bool {
         self.darwin_stack_checks.contains(&slot)
+    }
+
+    fn plain_darwin_stack_check_slot(&self, slot: u64) -> bool {
+        self.plain_darwin_stack_checks.contains(&slot)
     }
 
     fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
@@ -5188,6 +5426,15 @@ impl CalleeSource for ProfileSource<'_> {
             Self::Parts { .. } => self
                 .kept(|parts| &parts.stack_checks, any_stack_check_slot)
                 .is_some_and(|kept| kept.darwin_stack_check_slot(slot)),
+        }
+    }
+
+    fn plain_darwin_stack_check_slot(&self, slot: u64) -> bool {
+        match self {
+            Self::Names(names) => names.plain_darwin_stack_check_slot(slot),
+            Self::Parts { .. } => self
+                .kept(|parts| &parts.stack_checks, any_stack_check_slot)
+                .is_some_and(|kept| kept.plain_darwin_stack_check_slot(slot)),
         }
     }
 
@@ -5352,4 +5599,18 @@ fn auth_stub_keeps_archived_name_and_rejects_conflicting_slot_binding() {
         authenticated_stub_contract("_objc_release", slot, &named),
         Some(("_objc_release".to_owned(), None))
     );
+}
+
+#[cfg(test)]
+#[test]
+fn arm32_plt_stub_decodes_libsrtp_and_rejects_non_matching() {
+    let mut bytes = Vec::new();
+    for word in [0xe28f_c600_u32, 0xe28c_ca04, 0xe5bc_fa64, 0xd4d4_d4d4] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    assert_eq!(arm32_stub_entries(0xc770, &bytes), vec![(0xc770, 0x111dc)]);
+
+    let mut bad = bytes;
+    bad[0..4].copy_from_slice(&0xe1a0_0000_u32.to_le_bytes());
+    assert!(arm32_stub_entries(0xc770, &bad).is_empty());
 }

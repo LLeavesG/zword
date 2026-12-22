@@ -240,7 +240,9 @@ pub fn declaring_library(format: &str, library: &str) -> bool {
             library,
             "/usr/lib/libSystem.B.dylib"
                 | "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+                | "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
                 | "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit"
+                | "/System/Library/Frameworks/IOKit.framework/IOKit"
         ),
         _ => false,
     }
@@ -257,4 +259,34 @@ pub fn all() -> impl Iterator<Item = &'static FnSig> {
         .iter()
         .chain(DARWIN.iter())
         .chain(DARWIN_FRAMEWORKS.iter())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::declaring_library;
+
+    #[test]
+    fn recognizes_macos_and_ios_framework_install_names() {
+        assert!(declaring_library("macho", "/usr/lib/libSystem.B.dylib"));
+        assert!(declaring_library(
+            "macho",
+            "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+        ));
+        assert!(declaring_library(
+            "macho",
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        ));
+        assert!(declaring_library(
+            "macho",
+            "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit"
+        ));
+        assert!(declaring_library(
+            "macho",
+            "/System/Library/Frameworks/IOKit.framework/IOKit"
+        ));
+        assert!(!declaring_library(
+            "macho",
+            "/System/Library/Frameworks/Foundation.framework/Foundation"
+        ));
+    }
 }

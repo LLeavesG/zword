@@ -10,23 +10,25 @@
 //! built from. A build that runs out of budget saves what it has between
 //! batches and continues on the next call.
 
-use std::{collections::HashMap, path::Path, time::Instant};
+use std::{collections::HashMap, fmt::Write as _, path::Path, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
 };
 use serde::{Deserialize, Serialize};
+use yaxpeax_arm::armv7::{Opcode as ArmOpcode, Operand as ArmOperand};
 
 use crate::{
     analysis::InstructionSet,
+    arm32::{ArmMode, DecodeProfile, decode_with_profile},
     function_index::FunctionIndex,
     image::Image,
     nav_file::{self, ReadOutcome, u32_at, u64_at},
     store::object_directory,
 };
 
-pub(crate) const FEATURES_PROFILE: &str = "diff-features-v1";
+pub(crate) const FEATURES_PROFILE: &str = "diff-features-v4";
 const MAGIC: &[u8; 8] = b"ZWDFEA01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWDFPT01";
 const FILE_NAME: &str = "diff-features-v1.zwi";
@@ -45,7 +47,7 @@ const BATCH_FUNCTIONS: usize = 256;
 /// Instructions after an `adrp` within which its page still pairs with a
 /// low-12 offset. Every write the decoder models to the register ends the
 /// pairing earlier.
-const ADRP_WINDOW: u32 = 1024;
+const ADRP_WINDOW: u32 = 16_384;
 /// Longest string read behind a data reference.
 pub(crate) const MAX_STRING_BYTES: usize = 256;
 const MIN_STRING_CHARS: usize = 4;
@@ -122,6 +124,7 @@ impl Hash {
 pub(crate) enum Isa {
     X86 { bits: u32 },
     Aarch64,
+    Arm32,
 }
 
 impl Isa {
@@ -130,6 +133,7 @@ impl Isa {
             InstructionSet::X86 => Some(Self::X86 { bits: 64 }),
             InstructionSet::X86_32 => Some(Self::X86 { bits: 32 }),
             InstructionSet::Aarch64 => Some(Self::Aarch64),
+            InstructionSet::Arm32(_) => Some(Self::Arm32),
             _ => None,
         }
     }
@@ -384,6 +388,10 @@ impl Layout {
     fn immediate_address(&self, value: u64) -> bool {
         self.immediates_can_be_addresses && self.is_mapped(value)
     }
+
+    pub fn immediates_can_be_addresses(&self) -> bool {
+        self.immediates_can_be_addresses
+    }
 }
 
 /// The text of a string at `address`: NUL-terminated UTF-8 without control
@@ -443,7 +451,18 @@ impl<'a> FunctionDecoder<'a> {
 
     /// Decode the function at `start`. `end` is exclusive; at or below
     /// `start` it is unknown.
+    #[allow(dead_code)]
     pub fn decode(&mut self, start: u64, end: u64) -> Decoded {
+        self.decode_with_mode(start, end, None)
+    }
+
+    /// Decode the function at `start`, optionally forcing an ARM32 execution mode.
+    pub fn decode_with_mode(
+        &mut self,
+        start: u64,
+        end: u64,
+        arm_mode: Option<ArmMode>,
+    ) -> Decoded {
         let mut decoded = Decoded::default();
         let known = end > start;
         let mut length = if known {
@@ -456,9 +475,18 @@ impl<'a> FunctionDecoder<'a> {
             length = MAX_FUNCTION_BYTES;
             decoded.flags |= flag::TRUNCATED;
         }
+        let resolved_arm_mode = arm_mode.unwrap_or(if start & 1 != 0 {
+            ArmMode::Thumb
+        } else {
+            ArmMode::Arm
+        });
         let start = match self.isa {
             Isa::Aarch64 => start & !3,
             Isa::X86 { .. } => start,
+            Isa::Arm32 => match resolved_arm_mode {
+                ArmMode::Arm => start & !3,
+                ArmMode::Thumb => start & !1,
+            },
         };
         self.buffer.clear();
         while (self.buffer.len() as u64) < length {
@@ -485,6 +513,15 @@ impl<'a> FunctionDecoder<'a> {
         match self.isa {
             Isa::X86 { bits } => decode_x86(&self.layout, bits, start, &bytes, known, &mut decoded),
             Isa::Aarch64 => decode_aarch64(&self.layout, start, &bytes, known, &mut decoded),
+            Isa::Arm32 => decode_arm32(
+                Some(self.image),
+                &self.layout,
+                start,
+                &bytes,
+                known,
+                resolved_arm_mode,
+                &mut decoded,
+            ),
         }
         self.buffer = bytes;
         decoded
@@ -712,19 +749,44 @@ fn sign_extend(value: u32, bits: u32) -> i64 {
     ((u64::from(value) << shift) as i64) >> shift
 }
 
+fn merge_aarch64_pages(
+    dst: &mut [Option<(u64, u32)>; 32],
+    incoming: &[Option<(u64, u32)>; 32],
+) {
+    for (slot, inc) in dst.iter_mut().zip(incoming.iter()) {
+        *slot = match (*slot, *inc) {
+            (Some((p1, a1)), Some((p2, a2))) if p1 == p2 => Some((p1, a1.min(a2))),
+            _ => None,
+        };
+    }
+}
+
 fn decode_aarch64(_layout: &Layout, start: u64, bytes: &[u8], known: bool, decoded: &mut Decoded) {
     let end = start + bytes.len() as u64;
     let inside = |target: u64| target >= start && target < end;
     // The page an `adrp` put in a register, and the instruction count then.
     let mut pages: [Option<(u64, u32)>; 32] = [None; 32];
+    let mut branch_pages: HashMap<u64, [Option<(u64, u32)>; 32]> = HashMap::new();
     // A constant being assembled by `movz` and `movk`.
     let mut moving: Option<(u32, u64)> = None;
     let mut count = 0_u32;
     let mut after_stop = false;
+    let mut wipe_on_stop = false;
     let mut invalid = 0_u32;
     let mut furthest = start;
     for (index, chunk) in bytes.chunks_exact(4).enumerate() {
         let pc = start + 4 * index as u64;
+        if let Some(incoming) = branch_pages.remove(&pc) {
+            if after_stop {
+                pages = incoming;
+                after_stop = false;
+                wipe_on_stop = false;
+            } else {
+                merge_aarch64_pages(&mut pages, &incoming);
+            }
+        } else if wipe_on_stop {
+            pages = [None; 32];
+        }
         let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         decoded.bytes = pc + 4 - start;
         count += 1;
@@ -857,7 +919,12 @@ fn decode_aarch64(_layout: &Layout, start: u64, bytes: &[u8], known: bool, decod
             } else {
                 word >> 30
             };
-            let is_load = (word >> 22) & 1 == 1;
+            let opc = (word >> 22) & 3;
+            let is_load = if vector {
+                opc & 1 == 1
+            } else {
+                opc != 0 && !(word >> 30 == 3 && opc == 2)
+            };
             if let Some(page) = live(&pages, rn) {
                 let offset = u64::from((word >> 10) & 0xfff) << scale;
                 masked = word & 0xffc0_03ff;
@@ -886,22 +953,43 @@ fn decode_aarch64(_layout: &Layout, start: u64, bytes: &[u8], known: bool, decod
             let shift = if (word >> 22) & 1 == 1 { 12 } else { 0 };
             decoded.constant(u64::from((word >> 10) & 0xfff) << shift);
             pages[rd] = None;
-        } else if word & 0x0a00_0000 == 0x0a00_0000 || word & 0x1c00_0000 == 0x1000_0000 {
-            // Data processing with a register or immediate destination.
+        } else if word & 0xfff0_0000 == 0xd530_0000 {
+            // `mrs`: system register read clobbers Xd.
+            pages[rd] = None;
+        } else if word & 0x0e00_0000 == 0x0a00_0000
+            || word & 0x1c00_0000 == 0x1000_0000
+            || word & 0xbfe0_ec00 == 0x0e00_2c00
+            || (word & 0x5f20_fc00 == 0x1e20_0000 && ((word >> 16) & 7) != 7)
+        {
+            // Data processing with a GP register destination (excluding pure
+            // SIMD/FP ops that target Vd rather than Xd).
             pages[rd] = None;
         }
         // Any other load, and the second register of a load pair, ends a
-        // page the register held.
+        // page the register held. Pre/post-indexed loads/stores also writeback Rn.
         if (word >> 25) & 0b0101 == 0b0100 && (word >> 22) & 1 == 1 && word & 0x0400_0000 == 0 {
             pages[rd] = None;
             if word & 0x3800_0000 == 0x2800_0000 {
                 pages[((word >> 10) & 31) as usize] = None;
             }
         }
+        if (word & 0x3a00_0000 == 0x2800_0000 && matches!((word >> 23) & 3, 1 | 3))
+            || word & 0x3b20_0c00 == 0x3800_0400
+            || word & 0x3b20_0c00 == 0x3800_0c00
+        {
+            pages[rn] = None;
+        }
         if let Flow::Conditional(Some(target)) | Flow::Jump(Some(target)) = flow {
             furthest = furthest.max(target);
+            if target > pc {
+                branch_pages
+                    .entry(target)
+                    .and_modify(|existing| merge_aarch64_pages(existing, &pages))
+                    .or_insert(pages);
+            }
         }
         after_stop = matches!(flow, Flow::Stop | Flow::Jump(_) | Flow::IndirectJump);
+        wipe_on_stop = matches!(flow, Flow::Stop | Flow::Jump(_) | Flow::IndirectJump);
         let mut strict = Hash::new(b'a');
         strict.u32(masked);
         decoded.instructions.push(DecodedInstruction {
@@ -916,6 +1004,529 @@ fn decode_aarch64(_layout: &Layout, start: u64, bytes: &[u8], known: bool, decod
     }
     if let Some((_, value)) = moving {
         decoded.constant(value);
+    }
+}
+
+fn arm32_literal_target(mode: ArmMode, insn_bytes: &[u8], pc: u64) -> Option<(u8, u64)> {
+    let pc32 = u32::try_from(pc).ok()?;
+    match (mode, insn_bytes) {
+        (ArmMode::Arm, &[b0, b1, b2, b3]) => {
+            let word = u32::from_le_bytes([b0, b1, b2, b3]);
+            if word & 0x0f7f_0000 != 0x051f_0000 {
+                return None;
+            }
+            let rt = ((word >> 12) & 0xf) as u8;
+            let imm = (word & 0xfff) as i32;
+            let disp = if word & 0x0080_0000 != 0 { imm } else { -imm };
+            let base = pc32.wrapping_add(8) & !3;
+            Some((rt, u64::from(base.wrapping_add_signed(disp))))
+        }
+        (ArmMode::Thumb, &[lo, hi]) => {
+            let half = u16::from_le_bytes([lo, hi]);
+            if !(0x4800..=0x4fff).contains(&half) {
+                return None;
+            }
+            let rt = ((half >> 8) & 7) as u8;
+            let disp = u32::from(half & 0xff) * 4;
+            let base = pc32.wrapping_add(4) & !3;
+            Some((rt, u64::from(base.wrapping_add(disp))))
+        }
+        (ArmMode::Thumb, &[b0, b1, b2, b3]) => {
+            let first = u16::from_le_bytes([b0, b1]);
+            let second = u16::from_le_bytes([b2, b3]);
+            if first & 0xff7f != 0xf85f {
+                return None;
+            }
+            let rt = ((second >> 12) & 0xf) as u8;
+            let imm = i32::from(second & 0xfff);
+            let disp = if first & 0x80 != 0 { imm } else { -imm };
+            let base = pc32.wrapping_add(4) & !3;
+            Some((rt, u64::from(base.wrapping_add_signed(disp))))
+        }
+        _ => None,
+    }
+}
+
+fn arm32_is_nop(mode: ArmMode, insn_bytes: &[u8], after_stop: bool) -> bool {
+    match (mode, insn_bytes) {
+        (ArmMode::Arm, &[b0, b1, b2, b3]) => {
+            let w = u32::from_le_bytes([b0, b1, b2, b3]);
+            w == 0xe1a0_0000 || w == 0xe320_f000 || (after_stop && w == 0)
+        }
+        (ArmMode::Thumb, &[lo, hi]) => {
+            let h = u16::from_le_bytes([lo, hi]);
+            h == 0xbf00 || h == 0x46c0 || (after_stop && h == 0x0000)
+        }
+        (ArmMode::Thumb, &[b0, b1, b2, b3]) => {
+            let f = u16::from_le_bytes([b0, b1]);
+            let s = u16::from_le_bytes([b2, b3]);
+            (f == 0xf3af && s == 0x8000) || (after_stop && f == 0 && s == 0)
+        }
+        _ => false,
+    }
+}
+
+fn hash_arm32_operand(
+    strict: &mut Hash,
+    loose: &mut Hash,
+    operand: ArmOperand,
+    mask_pc_imm: bool,
+    decoded: &mut Decoded,
+    layout: &Layout,
+) {
+    match operand {
+        ArmOperand::Nothing => {}
+        ArmOperand::BranchOffset(_) | ArmOperand::BranchThumbOffset(_) => {
+            strict.byte(1);
+            loose.byte(1);
+        }
+        ArmOperand::Reg(reg) => {
+            strict.byte(2);
+            strict.byte(reg.number());
+            loose.byte(2);
+        }
+        ArmOperand::RegWBack(reg, wback) => {
+            strict.byte(3);
+            strict.byte(reg.number());
+            strict.byte(u8::from(wback));
+            loose.byte(3);
+        }
+        ArmOperand::RegList(mask) => {
+            strict.byte(4);
+            strict.u32(u32::from(mask));
+            loose.byte(4);
+        }
+        ArmOperand::RegDeref(reg) => {
+            strict.byte(5);
+            strict.byte(reg.number());
+            loose.byte(5);
+        }
+        ArmOperand::RegShift(_) => {
+            strict.byte(6);
+            loose.byte(6);
+        }
+        ArmOperand::RegDerefPostindexRegShift(reg, _, add, wback) => {
+            strict.byte(7);
+            strict.byte(reg.number());
+            strict.byte(u8::from(add) | (u8::from(wback) << 1));
+            loose.byte(7);
+        }
+        ArmOperand::RegDerefPreindexRegShift(reg, _, add, wback) => {
+            strict.byte(8);
+            strict.byte(reg.number());
+            strict.byte(u8::from(add) | (u8::from(wback) << 1));
+            loose.byte(8);
+        }
+        ArmOperand::RegDerefPostindexOffset(reg, off, add, wback) => {
+            strict.byte(9);
+            strict.byte(reg.number());
+            strict.byte(u8::from(add) | (u8::from(wback) << 1));
+            if !(mask_pc_imm && reg.number() == 15) {
+                strict.u32(u32::from(off));
+            }
+            loose.byte(9);
+        }
+        ArmOperand::RegDerefPreindexOffset(reg, off, add, wback) => {
+            strict.byte(10);
+            strict.byte(reg.number());
+            strict.byte(u8::from(add) | (u8::from(wback) << 1));
+            if !(mask_pc_imm && reg.number() == 15) {
+                strict.u32(u32::from(off));
+            }
+            loose.byte(10);
+        }
+        ArmOperand::RegDerefPostindexReg(base, idx, add, wback) => {
+            strict.byte(11);
+            strict.byte(base.number());
+            strict.byte(idx.number());
+            strict.byte(u8::from(add) | (u8::from(wback) << 1));
+            loose.byte(11);
+        }
+        ArmOperand::RegDerefPreindexReg(base, idx, add, wback) => {
+            strict.byte(12);
+            strict.byte(base.number());
+            strict.byte(idx.number());
+            strict.byte(u8::from(add) | (u8::from(wback) << 1));
+            loose.byte(12);
+        }
+        ArmOperand::Imm12(imm) => {
+            loose.byte(13);
+            if mask_pc_imm {
+                strict.byte(13);
+            } else {
+                strict.byte(14);
+                strict.u32(u32::from(imm));
+                decoded.constant(u64::from(imm));
+            }
+        }
+        ArmOperand::Imm32(imm) => {
+            loose.byte(15);
+            let value = u64::from(imm);
+            if mask_pc_imm {
+                strict.byte(13);
+            } else if layout.immediate_address(value) {
+                strict.byte(15);
+                decoded.reference(RefKind::Data, value);
+            } else {
+                strict.byte(16);
+                strict.u32(imm);
+                decoded.constant(value);
+            }
+        }
+        other => {
+            let tag = match other {
+                ArmOperand::CoprocOption(_) => 17,
+                ArmOperand::CReg(_) => 18,
+                ArmOperand::BankedReg(_, _) => 19,
+                ArmOperand::BankedSPSR(_) => 20,
+                ArmOperand::StatusRegMask(_) => 21,
+                ArmOperand::APSR => 22,
+                ArmOperand::SPSR => 23,
+                ArmOperand::CPSR => 24,
+                _ => 25,
+            };
+            strict.byte(tag);
+            loose.byte(tag);
+        }
+    }
+}
+
+fn decode_arm32(
+    image: Option<&Image>,
+    layout: &Layout,
+    start: u64,
+    bytes: &[u8],
+    known: bool,
+    mode: ArmMode,
+    decoded: &mut Decoded,
+) {
+    let end = start + bytes.len() as u64;
+    let inside = |target: u64| target >= start && target < end;
+    let step_on_err = if mode == ArmMode::Arm { 4 } else { 2 };
+    let pc_bias: u64 = if mode == ArmMode::Arm { 8 } else { 4 };
+    let mut lit_regs: [Option<u32>; 16] = [None; 16];
+    let mut movw_pending: Option<(usize, u32)> = None;
+    let mut opcode_buf = String::with_capacity(16);
+    let mut offset = 0_usize;
+    let mut after_stop = false;
+    let mut invalid = 0_u32;
+    let mut furthest = start;
+    let mut it_remaining = 0_u8;
+
+    while offset < bytes.len() {
+        let pc = start + offset as u64;
+        let arm_dec = decode_with_profile(mode, &bytes[offset..], pc, DecodeProfile::System);
+        let len = arm_dec.len();
+        if len == 0 || (arm_dec.flow().is_none() && arm_dec.instruction().is_none()) {
+            let advance = if len > 0 { len } else { step_on_err }.min(bytes.len() - offset);
+            decoded.bytes = (offset + advance) as u64;
+            decoded.flags |= flag::INVALID;
+            invalid += 1;
+            if invalid > MAX_INVALID {
+                break;
+            }
+            decoded.instructions.push(DecodedInstruction {
+                address: pc,
+                strict: INVALID_TOKEN,
+                loose: INVALID_TOKEN,
+                flow: Flow::Stop,
+            });
+            after_stop = true;
+            lit_regs = [None; 16];
+            movw_pending = None;
+            it_remaining = 0;
+            offset += advance;
+            continue;
+        }
+        decoded.bytes = (offset + len) as u64;
+        let insn_bytes = &bytes[offset..offset + len];
+        offset += len;
+
+        if arm32_is_nop(mode, insn_bytes, after_stop) {
+            it_remaining = it_remaining.saturating_sub(1);
+            continue;
+        }
+
+        let in_it = it_remaining > 0;
+        if in_it {
+            it_remaining -= 1;
+        }
+
+        let lit = arm32_literal_target(mode, insn_bytes, pc);
+        if let Some((rt, pool_addr)) = lit {
+            decoded.reference(RefKind::Data, pool_addr);
+            if usize::from(rt) < 16 {
+                lit_regs[usize::from(rt)] = None;
+            }
+            if let Some(img) = image
+                && let Ok(pool_bytes) = img.read_mapped_bytes(pool_addr, 4)
+                && pool_bytes.bytes.len() == 4
+            {
+                let word = u32::from_le_bytes([
+                    pool_bytes.bytes[0],
+                    pool_bytes.bytes[1],
+                    pool_bytes.bytes[2],
+                    pool_bytes.bytes[3],
+                ]);
+                if usize::from(rt) < 16 {
+                    lit_regs[usize::from(rt)] = Some(word);
+                }
+                let word_u64 = u64::from(word);
+                if layout.immediate_address(word_u64) {
+                    decoded.reference(RefKind::Data, word_u64);
+                }
+            }
+        }
+
+        let mut strict = Hash::new(b'r');
+        let mut loose = Hash::new(b'L');
+        strict.byte(u8::from(mode == ArmMode::Thumb));
+        loose.byte(u8::from(mode == ArmMode::Thumb));
+
+        let mut next_movw: Option<(usize, u32)> = None;
+        if let Some(insn) = arm_dec.instruction() {
+            opcode_buf.clear();
+            let _ = write!(&mut opcode_buf, "{:?}", insn.opcode);
+            strict.bytes(opcode_buf.as_bytes());
+            loose.bytes(opcode_buf.as_bytes());
+            strict.byte(insn.condition as u8);
+            strict.byte(u8::from(insn.s));
+
+            let is_adr = matches!(insn.opcode, ArmOpcode::ADR);
+            if is_adr {
+                let imm_disp = insn.operands.iter().find_map(|op| match op {
+                    ArmOperand::Imm12(v) => Some(u64::from(*v)),
+                    ArmOperand::Imm32(v) => Some(u64::from(*v)),
+                    _ => None,
+                });
+                if let Some(disp) = imm_disp {
+                    let base = (pc.wrapping_add(pc_bias)) & !3;
+                    decoded.reference(RefKind::Data, base.wrapping_add(disp));
+                }
+            }
+
+            if insn.opcode == ArmOpcode::MOV {
+                let lo_val = match insn.operands[1] {
+                    ArmOperand::Imm12(v) => Some(u32::from(v)),
+                    ArmOperand::Imm32(v) => Some(v),
+                    _ => None,
+                };
+                if let (ArmOperand::Reg(rd), Some(imm)) = (insn.operands[0], lo_val)
+                    && usize::from(rd.number()) < 16
+                {
+                    let idx = usize::from(rd.number());
+                    next_movw = Some((idx, imm & 0xffff));
+                    lit_regs[idx] = Some(imm & 0xffff);
+                }
+            } else if insn.opcode == ArmOpcode::MOVT {
+                if let (ArmOperand::Reg(rd), hi_op) = (insn.operands[0], insn.operands[1]) {
+                    let hi = match hi_op {
+                        ArmOperand::Imm12(v) => Some(u32::from(v)),
+                        ArmOperand::Imm32(v) => Some(v),
+                        _ => None,
+                    };
+                    let idx = usize::from(rd.number());
+                    if let (Some(hi_val), Some((prev_rd, prev_lo))) = (hi, movw_pending)
+                        && prev_rd == idx
+                    {
+                        let full = (hi_val << 16) | (prev_lo & 0xffff);
+                        lit_regs[idx] = Some(full);
+                        let full_u64 = u64::from(full);
+                        if layout.immediate_address(full_u64) {
+                            decoded.reference(RefKind::Data, full_u64);
+                        } else {
+                            decoded.constant(full_u64);
+                        }
+                    }
+                }
+            } else if insn.opcode == ArmOpcode::ADD {
+                // Track PIC `add rd, pc` (or `add rd, rx, pc`) paired with literal/movw offset.
+                let (dst_opt, src_opt) = match (insn.operands[0], insn.operands[1], insn.operands[2])
+                {
+                    (ArmOperand::Reg(rd), ArmOperand::Reg(rm), ArmOperand::Nothing)
+                        if rm.number() == 15 =>
+                    {
+                        (Some(rd.number()), Some(rd.number()))
+                    }
+                    (ArmOperand::Reg(rd), ArmOperand::Reg(rn), ArmOperand::Reg(rm))
+                        if rm.number() == 15 =>
+                    {
+                        (Some(rd.number()), Some(rn.number()))
+                    }
+                    (ArmOperand::Reg(rd), ArmOperand::Reg(rn), ArmOperand::Reg(rm))
+                        if rn.number() == 15 =>
+                    {
+                        (Some(rd.number()), Some(rm.number()))
+                    }
+                    _ => (None, None),
+                };
+                if let (Some(dst), Some(src)) = (dst_opt, src_opt)
+                    && usize::from(src) < 16
+                    && let Some(delta) = lit_regs[usize::from(src)]
+                {
+                    let resolved = u64::from((pc as u32).wrapping_add(pc_bias as u32).wrapping_add(delta));
+                    if layout.is_mapped(resolved) {
+                        decoded.reference(RefKind::Data, resolved);
+                    }
+                    if usize::from(dst) < 16 {
+                        lit_regs[usize::from(dst)] = None;
+                    }
+                } else if let ArmOperand::Reg(rd) = insn.operands[0]
+                    && usize::from(rd.number()) < 16
+                {
+                    lit_regs[usize::from(rd.number())] = None;
+                }
+            } else if lit.is_none()
+                && let ArmOperand::Reg(rd) = insn.operands[0]
+                && usize::from(rd.number()) < 16
+                && !matches!(
+                    insn.opcode,
+                    ArmOpcode::CMP
+                        | ArmOpcode::CMN
+                        | ArmOpcode::TEQ
+                        | ArmOpcode::TST
+                        | ArmOpcode::STR
+                        | ArmOpcode::STRB
+                        | ArmOpcode::STRH
+                        | ArmOpcode::STRD
+                )
+            {
+                lit_regs[usize::from(rd.number())] = None;
+            }
+
+            if insn.opcode == ArmOpcode::IT {
+                // Count masked instructions in T1 IT encoding: trailing zeros determine length 1..4.
+                let mask = u16::from_le_bytes([insn_bytes[0], insn_bytes[1]]) & 0xf;
+                it_remaining = if mask != 0 {
+                    (4 - mask.trailing_zeros()).min(4) as u8
+                } else {
+                    0
+                };
+            }
+
+            let mask_imm = is_adr || lit.is_some();
+            for operand in insn.operands {
+                hash_arm32_operand(&mut strict, &mut loose, operand, mask_imm, decoded, layout);
+            }
+        } else {
+            strict.byte(0xfe);
+            loose.byte(0xfe);
+            strict.bytes(
+                arm_dec
+                    .text()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("ext")
+                    .as_bytes(),
+            );
+            loose.bytes(
+                arm_dec
+                    .text()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("ext")
+                    .as_bytes(),
+            );
+        }
+        if let Some((prev_rd, prev_lo)) = movw_pending
+            && next_movw.is_none()
+            && !arm_dec
+                .instruction()
+                .is_some_and(|i| i.opcode == ArmOpcode::MOVT)
+        {
+            decoded.constant(u64::from(prev_lo));
+            let _ = prev_rd;
+        }
+        movw_pending = next_movw;
+
+        let direct = arm_dec.direct_target(pc);
+        let flow = match arm_dec.flow().unwrap_or(FlowControl::Next) {
+            FlowControl::Next | FlowControl::XbeginXabortXend => Flow::Next,
+            FlowControl::Call => {
+                if let Some(target) = direct {
+                    decoded.reference(RefKind::Call, target);
+                }
+                for slot in lit_regs.iter_mut().take(4) {
+                    *slot = None;
+                }
+                Flow::Call
+            }
+            FlowControl::IndirectCall => {
+                for slot in lit_regs.iter_mut().take(4) {
+                    *slot = None;
+                }
+                Flow::Call
+            }
+            FlowControl::ConditionalBranch => match direct {
+                Some(target) if inside(target) => Flow::Conditional(Some(target)),
+                Some(target) => {
+                    decoded.reference(RefKind::Jump, target);
+                    Flow::Conditional(None)
+                }
+                None => Flow::Conditional(None),
+            },
+            FlowControl::UnconditionalBranch => {
+                let conditional = in_it
+                    || arm_dec
+                        .instruction()
+                        .is_some_and(|i| i.condition != yaxpeax_arm::armv7::ConditionCode::AL);
+                match direct {
+                    Some(target) if inside(target) => {
+                        if conditional {
+                            Flow::Conditional(Some(target))
+                        } else {
+                            Flow::Jump(Some(target))
+                        }
+                    }
+                    Some(target) => {
+                        decoded.reference(RefKind::Jump, target);
+                        if conditional {
+                            Flow::Conditional(None)
+                        } else {
+                            Flow::Jump(None)
+                        }
+                    }
+                    None => {
+                        if conditional {
+                            Flow::Conditional(None)
+                        } else {
+                            Flow::Jump(None)
+                        }
+                    }
+                }
+            }
+            FlowControl::IndirectBranch => {
+                decoded.flags |= flag::INDIRECT_JUMP;
+                Flow::IndirectJump
+            }
+            FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception => {
+                if in_it
+                    || arm_dec
+                        .instruction()
+                        .is_some_and(|i| i.condition != yaxpeax_arm::armv7::ConditionCode::AL)
+                {
+                    Flow::Conditional(None)
+                } else {
+                    Flow::Stop
+                }
+            }
+        };
+        if let Flow::Conditional(Some(target)) | Flow::Jump(Some(target)) = flow {
+            furthest = furthest.max(target);
+        }
+        after_stop = matches!(flow, Flow::Stop | Flow::Jump(_) | Flow::IndirectJump);
+        decoded.instructions.push(DecodedInstruction {
+            address: pc,
+            strict: strict.finish32(),
+            loose: loose.finish32(),
+            flow,
+        });
+        if !known && ends_unknown_extent(flow, pc + len as u64, furthest) {
+            break;
+        }
+    }
+    if let Some((_, prev_lo)) = movw_pending {
+        decoded.constant(u64::from(prev_lo));
     }
 }
 
@@ -1297,7 +1908,7 @@ pub(crate) fn build(
                     ..Decoded::default()
                 }
             } else {
-                decoder.decode(function.address, function.end)
+                decoder.decode_with_mode(function.address, function.end, function.arm_mode())
             };
             for (bit, counter) in [
                 (flag::UNREADABLE, &mut coverage.unreadable_functions),
@@ -1534,6 +2145,70 @@ mod tests {
     }
 
     #[test]
+    fn aarch64_adrp_survives_simd_and_early_return_epilogue() {
+        let make = |start: u64, data: u64| -> Vec<u32> {
+            let pages = ((data & !0xfff) as i64 - (start & !0xfff) as i64) >> 12;
+            let immlo = (pages as u32) & 3;
+            let immhi = ((pages as u32) >> 2) & 0x7_ffff;
+            // 0: adrp x22, page
+            let adrp = 0x9000_0016 | (immlo << 29) | (immhi << 5);
+            // 1: movi v22.8b, #0xc0 (SIMD reg V22 must NOT clobber GP X22 page!)
+            let movi = 0x0f06_e416;
+            // 2: cbz x0, +3 (+12 bytes -> index 5)
+            let cbz = 0xb400_0060;
+            // 3: ldp x22, x21, [sp, #0x20] (early return epilogue restores X22)
+            let ldp = 0xa942_57f6;
+            // 4: ret
+            let ret = 0xd65f_03c0;
+            // 5: ldr x8, [x22, #lo] (must still pair with adrp x22 from index 0!)
+            let scaled = ((data & 0xfff) as u32) >> 3;
+            let ldr = 0xf940_02c8 | (scaled << 10);
+            vec![adrp, movi, cbz, ldp, ret, ldr, ret]
+        };
+        let first = a64(0x40_1000, &make(0x40_1000, 0x60_0d88));
+        let moved = a64(0x40_5200, &make(0x40_5200, 0x62_1be0));
+        let strict = |decoded: &Decoded| -> Vec<u32> {
+            decoded.instructions.iter().map(|i| i.strict).collect()
+        };
+        assert_eq!(strict(&first), strict(&moved));
+        assert_eq!(first.references.len(), 1);
+        assert_eq!(first.references[0].target, 0x60_0d88);
+        assert_eq!(moved.references[0].target, 0x62_1be0);
+    }
+
+    #[test]
+    fn aarch64_adrp_does_not_leak_across_unconditional_jump_into_loop_body() {
+        let start = 0x10_bd18_u64;
+        let page = 0x2_e000_u64;
+        let pages = ((page as i64) - ((start & !0xfff) as i64)) >> 12;
+        let immlo = (pages as u32) & 3;
+        let immhi = ((pages as u32) >> 2) & 0x7_ffff;
+        // adrp x8, 0x2e000
+        let adrp = 0x9000_0008 | (immlo << 29) | (immhi << 5);
+        // ldr d8, [x8, #0xb80]  (64-bit vector scale 3 -> imm12 = 0xb80 >> 3 = 0x170)
+        let ldr_d8 = 0xfd40_0108 | ((0xb80 >> 3) << 10);
+        // b +0x18 (skips loop body below; x8 is a loop pointer inside body, not page 0x2e000)
+        let b_fwd = 0x1400_0006;
+        // Loop body entered from elsewhere:
+        // ldr x9, [x8, #0x40] (imm12 = 0x40 >> 3 = 8)
+        let ldr_x9 = 0xf940_2109;
+        // ldr q1, [x8, #0x10] (imm12 = 0x10 >> 4 = 1)
+        let ldr_q1 = 0x3dc0_0501;
+        // ldr q0, [x8]
+        let ldr_q0 = 0x3dc0_0100;
+        // ret
+        let ret = 0xd65f_03c0;
+        let decoded = a64(start, &[adrp, ldr_d8, b_fwd, ldr_x9, ldr_q1, ldr_q0, ret]);
+        let data_targets: Vec<u64> = decoded
+            .references
+            .iter()
+            .filter(|r| r.kind == RefKind::Data)
+            .map(|r| r.target)
+            .collect();
+        assert_eq!(data_targets, vec![page + 0xb80]);
+    }
+
+    #[test]
     fn blocks_follow_branches() {
         // test edi, edi; je +3; mov eax, 1; ret; xor eax, eax; ret
         let decoded = x86(
@@ -1569,6 +2244,47 @@ mod tests {
             &mut decoded,
         );
         assert_eq!(decoded.instructions.len(), 2);
+    }
+
+    #[test]
+    fn arm32_and_thumb_features_mask_position_and_keep_shape() {
+        assert_eq!(Isa::for_format("elf", "arm"), Some(Isa::Arm32));
+        // ARM mode: mov r0, #1; bl +0x10; ldr r1, [pc, #8]; bx lr
+        let code_a: [u32; 4] = [0xe3a0_0001, 0xeb00_0002, 0xe59f_1008, 0xe12f_ff1e];
+        let code_b: [u32; 4] = [0xe3a0_0001, 0xeb00_0100, 0xe59f_1014, 0xe12f_ff1e];
+        let bytes_a: Vec<u8> = code_a.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bytes_b: Vec<u8> = code_b.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut dec_a = Decoded::default();
+        let mut dec_b = Decoded::default();
+        decode_arm32(None, &layout(), 0x40_1000, &bytes_a, true, ArmMode::Arm, &mut dec_a);
+        decode_arm32(None, &layout(), 0x50_2000, &bytes_b, true, ArmMode::Arm, &mut dec_b);
+        assert_eq!(dec_a.instructions.len(), 4);
+        assert_eq!(dec_a.instructions.len(), dec_b.instructions.len());
+        let strict_a: Vec<u32> = dec_a.instructions.iter().map(|i| i.strict).collect();
+        let strict_b: Vec<u32> = dec_b.instructions.iter().map(|i| i.strict).collect();
+        assert_eq!(strict_a, strict_b);
+        assert!(dec_a.references.iter().any(|r| r.kind == RefKind::Call && r.target == 0x40_1014));
+        assert!(dec_a.references.iter().any(|r| r.kind == RefKind::Data && r.target == 0x40_1018));
+
+        // Thumb-16 + Thumb-32 mode: push {r4, lr}; movs r0, #1; bl +0x20; ldr r1, [pc, #4]; pop {r4, pc}
+        let thumb_a: Vec<u8> = [0xb510_u16, 0x2001, 0xf000, 0xf810, 0x4901, 0xbd10]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let thumb_b: Vec<u8> = [0xb510_u16, 0x2001, 0xf000, 0xf840, 0x4908, 0xbd10]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let mut tdec_a = Decoded::default();
+        let mut tdec_b = Decoded::default();
+        decode_arm32(None, &layout(), 0x40_2000, &thumb_a, true, ArmMode::Thumb, &mut tdec_a);
+        decode_arm32(None, &layout(), 0x50_4000, &thumb_b, true, ArmMode::Thumb, &mut tdec_b);
+        assert_eq!(tdec_a.instructions.len(), 5);
+        assert_eq!(
+            tdec_a.instructions.iter().map(|i| i.strict).collect::<Vec<_>>(),
+            tdec_b.instructions.iter().map(|i| i.strict).collect::<Vec<_>>()
+        );
+        assert_eq!(tdec_a.instructions.last().unwrap().flow, Flow::Stop);
     }
 
     /// A unique scratch root `%TEMP%/zword-test-<name>-<pid>-<n>` made with

@@ -80,6 +80,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
         self.inner.slot_name(slot)
     }
 
+    fn arm32_plt_name(&self, address: u64) -> Option<String> {
+        self.inner.arm32_plt_name(address)
+    }
+
     fn guard_dispatch_start(&self, address: u64) -> bool {
         self.inner.guard_dispatch_start(address)
     }
@@ -98,6 +102,10 @@ impl CalleeSource for Pe32ImportThunks<'_> {
 
     fn darwin_stack_check_slot(&self, slot: u64) -> bool {
         self.inner.darwin_stack_check_slot(slot)
+    }
+
+    fn plain_darwin_stack_check_slot(&self, slot: u64) -> bool {
+        self.inner.plain_darwin_stack_check_slot(slot)
     }
 
     fn name_evidence(&self, address: u64) -> Option<String> {

@@ -44,7 +44,7 @@
 //! assumption. Earlier profiles keep the check in the text.
 
 use super::calls::{Frame, entry_stack_offset};
-use super::hir::{Function, Op, Pred, Terminator, ValueId, VarId};
+use super::hir::{Function, IntrinsicDef, Op, Pred, Terminator, ValueId, VarId};
 use super::literals::LiteralSource;
 use super::origin::Basis;
 use super::simplify;
@@ -97,6 +97,8 @@ pub fn darwin_stack_pointer(function: &Function) -> Option<VarId> {
 enum Guard<'a> {
     /// At `fs_base + 0x28` (x86-64 System V).
     Fs(VarId),
+    /// At `tpidr_el0 + 0x28` (Android/Linux AArch64, `PassSet::NATIVE_CLEANUPS`).
+    Aarch64Tpidr,
     /// At the address a `__got` entry bound to `___stack_chk_guard` holds
     /// (Darwin, the use-types layer).
     Darwin(&'a dyn LiteralSource),
@@ -107,19 +109,83 @@ impl Guard<'_> {
     fn loads(self, function: &Function, id: ValueId) -> bool {
         match self {
             Guard::Fs(fs) => guard_load(function, fs, id),
+            Guard::Aarch64Tpidr => aarch64_tls_guard_load(function, id),
             Guard::Darwin(source) => darwin_guard_load(function, source, id),
         }
     }
 }
 
+/// The `Op::Intrinsic` tuple id if `id` is the result of reading AArch64's
+/// `tpidr_el0` system register.
+pub fn aarch64_tpidr_read(function: &Function, id: ValueId) -> Option<ValueId> {
+    let Op::Result {
+        of: tuple,
+        index: 0,
+    } = function.values.get(id as usize)?.op
+    else {
+        return None;
+    };
+    let Op::Intrinsic { name, .. } = function.values.get(tuple as usize)?.op else {
+        return None;
+    };
+    let Some(IntrinsicDef::Effect { effect, .. }) = function.intrinsics.get(name as usize)
+    else {
+        return None;
+    };
+    matches!(
+        &**effect,
+        crate::ir::Effect::Aarch64System {
+            op: crate::ir::Aarch64SystemOp::ReadRegister,
+            name,
+            ..
+        } if name == "tpidr_el0"
+    )
+    .then_some(tuple)
+}
+
+/// `(res_id, tuple_id)` if `id` is the 64-bit load of `*(tpidr_el0 + 0x28)`.
+pub fn aarch64_tls_guard_tpidr(function: &Function, id: ValueId) -> Option<(ValueId, ValueId)> {
+    let value = function.values.get(id as usize)?;
+    let Op::Load { addr, .. } = value.op else {
+        return None;
+    };
+    if value.bits != 64 {
+        return None;
+    }
+    let Op::Bin(BinaryOp::Add, a, b) = function.value(addr).op else {
+        return None;
+    };
+    let is_offset = |v: ValueId| matches!(function.value(v).op, Op::Const(c) if c == GUARD_OFFSET);
+    if is_offset(b) {
+        return aarch64_tpidr_read(function, a).map(|tuple| (a, tuple));
+    }
+    if is_offset(a) {
+        return aarch64_tpidr_read(function, b).map(|tuple| (b, tuple));
+    }
+    None
+}
+
+/// Whether `id` is the 64-bit load of AArch64's TLS stack guard `*(tpidr_el0 + 0x28)`.
+pub fn aarch64_tls_guard_load(function: &Function, id: ValueId) -> bool {
+    aarch64_tls_guard_tpidr(function, id).is_some()
+}
+
 /// The guard source of `function` and its stack pointer: the `fs` form
-/// when the function reads `fs`, else Darwin's when `source` is given.
-fn guard_of<'a>(
+/// when the function reads `fs`, AArch64 `tpidr_el0 + 0x28` when enabled,
+/// else Darwin's when `source` is given.
+fn guard_of_with<'a>(
     function: &Function,
     source: Option<&'a dyn LiteralSource>,
+    aarch64_tls: bool,
 ) -> Option<(Guard<'a>, VarId)> {
     if let (Some(fs), Some(sp)) = (fs_base(function), rsp(function)) {
         return Some((Guard::Fs(fs), sp));
+    }
+    if aarch64_tls
+        && let Some(sp) = darwin_stack_pointer(function)
+        && (0..function.values.len() as ValueId).any(|id| aarch64_tls_guard_load(function, id))
+    {
+        return Some((Guard::Aarch64Tpidr, sp));
     }
     Some((Guard::Darwin(source?), darwin_stack_pointer(function)?))
 }
@@ -193,7 +259,17 @@ pub fn guard_slots_from(
     function: &Function,
     source: Option<&dyn LiteralSource>,
 ) -> Vec<(ValueId, i64)> {
-    let Some((guard, sp)) = guard_of(function, source) else {
+    guard_slots_from_with(function, source, false)
+}
+
+/// As `guard_slots_from`, optionally including AArch64 `*(tpidr_el0 + 0x28)`
+/// (`PassSet::NATIVE_CLEANUPS`).
+pub fn guard_slots_from_with(
+    function: &Function,
+    source: Option<&dyn LiteralSource>,
+    aarch64_tls: bool,
+) -> Vec<(ValueId, i64)> {
+    let Some((guard, sp)) = guard_of_with(function, source, aarch64_tls) else {
         return Vec::new();
     };
     let mut slots: Vec<(ValueId, i64)> = Vec::new();
@@ -245,13 +321,26 @@ pub fn run_darwin(function: &mut Function, source: &dyn LiteralSource) -> bool {
     !(fs_base(function).is_some() && rsp(function).is_some()) && run_from(function, Some(source))
 }
 
+/// `PassSet::NATIVE_CLEANUPS`: fold AArch64 `*(tpidr_el0 + 0x28)` canary checks.
+pub fn run_aarch64_tls(function: &mut Function) -> bool {
+    !(fs_base(function).is_some() && rsp(function).is_some()) && run_with_guard(function, None, true)
+}
+
 /// As `run`; with `source` (the use-types layer) the checks of Darwin's
 /// guard are folded too.
 pub fn run_from(function: &mut Function, source: Option<&dyn LiteralSource>) -> bool {
-    let Some((guard, sp)) = guard_of(function, source) else {
+    run_with_guard(function, source, false)
+}
+
+fn run_with_guard(
+    function: &mut Function,
+    source: Option<&dyn LiteralSource>,
+    aarch64_tls: bool,
+) -> bool {
+    let Some((guard, sp)) = guard_of_with(function, source, aarch64_tls) else {
         return false;
     };
-    let slots = guard_slots_from(function, source);
+    let slots = guard_slots_from_with(function, source, aarch64_tls);
     if slots.is_empty() {
         return false;
     }
@@ -340,7 +429,7 @@ pub fn run_from(function: &mut Function, source: Option<&dyn LiteralSource>) -> 
     // the call of `__stack_chk_fail`, whose candidate arguments read it).
     let runs = match guard {
         Guard::Fs(_) => vec![true; function.blocks.len()],
-        Guard::Darwin(_) => blocks_that_run(function, &folded),
+        Guard::Darwin(_) | Guard::Aarch64Tpidr => blocks_that_run(function, &folded),
     };
     for (index, block) in function.blocks.iter().enumerate() {
         if !runs[index] {
@@ -367,6 +456,26 @@ pub fn run_from(function: &mut Function, source: Option<&dyn LiteralSource>) -> 
         value.op = Op::constant(constant);
         value.basis = Basis::Assumed;
     }
+    if matches!(guard, Guard::Aarch64Tpidr) {
+        for def in &mut function.intrinsics {
+            if let IntrinsicDef::Effect {
+                effect,
+                side_effect,
+                ..
+            } = def
+                && matches!(
+                    &**effect,
+                    crate::ir::Effect::Aarch64System {
+                        op: crate::ir::Aarch64SystemOp::ReadRegister,
+                        name,
+                        ..
+                    } if name == "tpidr_el0"
+                )
+            {
+                *side_effect = false;
+            }
+        }
+    }
     // A constant is a leaf: it leaves its block.
     for block in &mut function.blocks {
         block
@@ -390,11 +499,26 @@ fn blocks_that_run(function: &Function, folded: &[(ValueId, u128)]) -> Vec<bool>
         if std::mem::replace(&mut runs[index], true) {
             continue;
         }
-        if let Terminator::Branch { cond, then_, else_ } = &block.term
-            && let Some(&(_, constant)) = folded.iter().find(|(id, _)| id == cond)
-        {
-            pending.push(if constant == 1 { *then_ } else { *else_ } as usize);
-            continue;
+        if let Terminator::Branch { cond, then_, else_ } = &block.term {
+            if let Some(&(_, constant)) = folded.iter().find(|(id, _)| id == cond) {
+                pending.push(if constant == 1 { *then_ } else { *else_ } as usize);
+                continue;
+            }
+            if let Op::Cmp {
+                pred: pred @ (Pred::Eq | Pred::Ne),
+                a,
+                b,
+            } = function.value(*cond).op
+            {
+                let zero =
+                    |v: ValueId| matches!(function.value(v).op, Op::Const(c) if c.get() == 0);
+                let folded_zero = |v: ValueId| folded.iter().any(|&(id, c)| id == v && c == 0);
+                if (folded_zero(a) && zero(b)) || (folded_zero(b) && zero(a)) {
+                    let taken = matches!(pred, Pred::Eq);
+                    pending.push(if taken { *then_ } else { *else_ } as usize);
+                    continue;
+                }
+            }
         }
         pending.extend(block.succs.iter().map(|&next| next as usize));
     }

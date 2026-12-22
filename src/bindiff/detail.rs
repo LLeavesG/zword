@@ -1,6 +1,7 @@
-//! What differs inside one matched pair: basic blocks, calls, strings and
-//! constants from a fresh decode of both bodies, and a line diff of the two
-//! pseudocode texts with addresses normalised.
+//! What differs structurally inside one matched pair: basic blocks, calls,
+//! strings, and constants from a fresh decode of both bodies.
+//! Pseudocode normalisation and line diffing live in [`super::pseudocode_diff`]
+//! and [`super::line_diff`].
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use crate::{function_index::FunctionIndex, image::Image, onecall::hex};
 
 use super::{
-    features::{Decoded, Features, FunctionDecoder, Hash, Isa, Layout, string_at},
+    features::{Decoded, Features, FunctionDecoder, Hash, Isa, string_at},
     matcher::{Resolver, Target, dice, observed_name},
     result::Diff,
 };
@@ -19,11 +20,6 @@ const MAX_LISTED: usize = 64;
 /// Block pairs scored after equal blocks are paired.
 const MAX_BLOCK_SCORES: usize = 250_000;
 const MIN_BLOCK_SCORE: u32 = 500;
-/// Pseudocode lines compared on each side.
-pub(crate) const MAX_DIFF_LINES: usize = 4_000;
-/// Edit distance at which the line diff gives up.
-const MAX_EDITS: usize = 2_000;
-const CONTEXT_LINES: usize = 3;
 
 /// One build of the pair.
 pub(crate) struct PairSide<'a> {
@@ -52,7 +48,7 @@ impl PairMap {
         map
     }
 
-    fn of(&self, is_new: bool, ordinal: u32) -> Option<u32> {
+    pub(crate) fn of(&self, is_new: bool, ordinal: u32) -> Option<u32> {
         if is_new {
             self.new.get(&ordinal).copied()
         } else {
@@ -63,18 +59,23 @@ impl PairMap {
 
 /// The name a matched pair shows in normalised text: the old build's
 /// observed name, else the new build's, else `fn_<pair>`.
-fn pair_label(diff: &Diff, old: &FunctionIndex, new: &FunctionIndex, pair: u32) -> String {
+pub(crate) fn pair_label(
+    diff: &Diff,
+    old: &FunctionIndex,
+    new: &FunctionIndex,
+    pair: u32,
+) -> String {
     let row = &diff.pairs[pair as usize];
     observed_name(old, row.old as usize)
         .or_else(|| observed_name(new, row.new as usize))
         .map_or_else(|| format!("fn_{pair}"), str::to_owned)
 }
 
-struct Labeller<'a> {
-    diff: &'a Diff,
-    pairs: &'a PairMap,
-    old_index: &'a FunctionIndex,
-    new_index: &'a FunctionIndex,
+pub(crate) struct Labeller<'a> {
+    pub(crate) diff: &'a Diff,
+    pub(crate) pairs: &'a PairMap,
+    pub(crate) old_index: &'a FunctionIndex,
+    pub(crate) new_index: &'a FunctionIndex,
 }
 
 impl Labeller<'_> {
@@ -95,7 +96,12 @@ impl Labeller<'_> {
 
 fn decode(side: &PairSide<'_>, isa: Isa) -> Decoded {
     let function = &side.features.functions[side.ordinal as usize];
-    FunctionDecoder::new(side.image, isa).decode(function.address, function.end)
+    let index_fn = side.index.function(side.ordinal as usize);
+    FunctionDecoder::new(side.image, isa).decode_with_mode(
+        function.address,
+        function.end,
+        index_fn.arm_mode(),
+    )
 }
 
 /// Per instruction: the strict token combined with what its references
@@ -341,395 +347,4 @@ pub(crate) fn code(
         },
         "instructions": {"old": old_decoded.instructions.len(), "new": new_decoded.instructions.len()},
     })
-}
-
-/// Rewrites the addresses in pseudocode of one build so the text of two
-/// builds compares: a function becomes its pair label, an address inside
-/// the function `L<n>`, a string its quoted text, other mapped addresses
-/// `data_<n>`, numbered by first use.
-pub(crate) struct Normaliser<'a> {
-    labeller: &'a Labeller<'a>,
-    side: &'a PairSide<'a>,
-    layout: Layout,
-    is_new: bool,
-    labels: HashMap<u64, String>,
-    next_label: usize,
-    next_data: usize,
-}
-
-impl<'a> Normaliser<'a> {
-    fn new(labeller: &'a Labeller<'a>, side: &'a PairSide<'a>, is_new: bool) -> Self {
-        Self {
-            labeller,
-            side,
-            layout: Layout::new(side.image),
-            is_new,
-            labels: HashMap::new(),
-            next_label: 0,
-            next_data: 0,
-        }
-    }
-
-    fn address(&mut self, value: u64, label: bool) -> Option<String> {
-        if let Some(known) = self.labels.get(&value) {
-            return Some(known.clone());
-        }
-        let function = &self.side.features.functions[self.side.ordinal as usize];
-        let inside = value >= function.address && value < function.end.max(function.address + 1);
-        let text = if label {
-            self.next_label += 1;
-            format!("L{}", self.next_label)
-        } else if let Some(entry) = self.side.index.at_entry(value) {
-            match self.labeller.pairs.of(self.is_new, entry.ordinal as u32) {
-                Some(pair) => pair_label(
-                    self.labeller.diff,
-                    self.labeller.old_index,
-                    self.labeller.new_index,
-                    pair,
-                ),
-                None => "fn_unmatched".to_owned(),
-            }
-        } else if inside && value >= 0x1000 {
-            self.next_label += 1;
-            format!("L{}", self.next_label)
-        } else if !(value >= 0x1000 && self.layout.is_mapped(value)) {
-            return None;
-        } else if let Some(text) = string_at(self.side.image, value) {
-            format!("{text:?}")
-        } else {
-            self.next_data += 1;
-            format!("data_{}", self.next_data)
-        };
-        self.labels.insert(value, text.clone());
-        Some(text)
-    }
-
-    pub fn line(&mut self, line: &str) -> String {
-        let line = strip_address_comments(line);
-        let bytes = line.as_bytes();
-        let mut out = String::with_capacity(line.len());
-        let mut at = 0;
-        while at < bytes.len() {
-            let start = at;
-            if bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_' {
-                while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
-                    at += 1;
-                }
-                let word = &line[start..at];
-                let parsed = if let Some(digits) = word.strip_prefix("0x") {
-                    u64::from_str_radix(digits, 16).ok().map(|v| (v, false))
-                } else if let Some(digits) = word.strip_prefix("sub_") {
-                    u64::from_str_radix(digits, 16).ok().map(|v| (v, false))
-                } else if let Some(digits) = word.strip_prefix("L_") {
-                    u64::from_str_radix(digits, 16).ok().map(|v| (v, true))
-                } else {
-                    None
-                };
-                match parsed.and_then(|(value, label)| self.address(value, label)) {
-                    Some(text) => out.push_str(&text),
-                    None => out.push_str(word),
-                }
-            } else {
-                let character = line[at..].chars().next().unwrap_or(' ');
-                out.push(character);
-                at += character.len_utf8();
-            }
-        }
-        out
-    }
-}
-
-/// Remove ` /* 0x1234 */` address notes the decompiler puts after strings.
-fn strip_address_comments(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(at) = rest.find(" /* 0x") {
-        let after = &rest[at + 6..];
-        let digits = after
-            .bytes()
-            .take_while(|byte| byte.is_ascii_hexdigit())
-            .count();
-        if digits > 0 && after[digits..].starts_with(" */") {
-            out.push_str(&rest[..at]);
-            rest = &after[digits + 3..];
-        } else {
-            out.push_str(&rest[..at + 6]);
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// One line of a hunk.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Edit {
-    Same(usize, usize),
-    Removed(usize),
-    Added(usize),
-}
-
-/// Myers' diff of two line lists. `None` when the edit distance passes
-/// [`MAX_EDITS`].
-pub(crate) fn line_diff(old: &[String], new: &[String]) -> Option<Vec<Edit>> {
-    let (n, m) = (old.len() as isize, new.len() as isize);
-    let max = (n + m) as usize;
-    let limit = max.min(MAX_EDITS);
-    let offset = limit as isize + 1;
-    let mut v = vec![0_isize; 2 * limit + 3];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
-    let mut found = None;
-    for d in 0..=limit as isize {
-        // The frontier before step d, for k in -d-1..=d+1.
-        trace.push(v[(offset - d - 1) as usize..=(offset + d + 1) as usize].to_vec());
-        let mut k = -d;
-        while k <= d {
-            let index = (k + offset) as usize;
-            let mut x = if k == -d || (k != d && v[index - 1] < v[index + 1]) {
-                v[index + 1]
-            } else {
-                v[index - 1] + 1
-            };
-            let mut y = x - k;
-            while x < n && y < m && old[x as usize] == new[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            v[index] = x;
-            if x >= n && y >= m {
-                found = Some(d);
-                break;
-            }
-            k += 2;
-        }
-        if found.is_some() {
-            break;
-        }
-    }
-    let distance = found?;
-    // Walk back through the saved frontiers.
-    let mut edits = Vec::new();
-    let (mut x, mut y) = (n, m);
-    for d in (1..=distance).rev() {
-        let v = &trace[d as usize];
-        let k = x - y;
-        let index = |k: isize| (k + d + 1) as usize;
-        let previous_k = if k == -d || (k != d && v[index(k - 1)] < v[index(k + 1)]) {
-            k + 1
-        } else {
-            k - 1
-        };
-        let previous_x = v[index(previous_k)];
-        let previous_y = previous_x - previous_k;
-        while x > previous_x && y > previous_y {
-            x -= 1;
-            y -= 1;
-            edits.push(Edit::Same(x as usize, y as usize));
-        }
-        if x == previous_x {
-            y -= 1;
-            edits.push(Edit::Added(y as usize));
-        } else {
-            x -= 1;
-            edits.push(Edit::Removed(x as usize));
-        }
-    }
-    while x > 0 && y > 0 {
-        x -= 1;
-        y -= 1;
-        edits.push(Edit::Same(x as usize, y as usize));
-    }
-    edits.reverse();
-    Some(edits)
-}
-
-/// Hunk lines: every changed line with up to three equal lines around it,
-/// and a `@@` header line per hunk.
-pub(crate) fn hunk_lines(edits: &[Edit], old: &[String], new: &[String]) -> Vec<Value> {
-    let changed: Vec<bool> = edits
-        .iter()
-        .map(|edit| !matches!(edit, Edit::Same(..)))
-        .collect();
-    let mut keep = vec![false; edits.len()];
-    for (at, is_changed) in changed.iter().enumerate() {
-        if *is_changed {
-            let low = at.saturating_sub(CONTEXT_LINES);
-            let high = (at + CONTEXT_LINES + 1).min(edits.len());
-            keep[low..high].iter_mut().for_each(|slot| *slot = true);
-        }
-    }
-    let mut lines = Vec::new();
-    let mut at = 0;
-    while at < edits.len() {
-        if !keep[at] {
-            at += 1;
-            continue;
-        }
-        let end = (at..edits.len()).find(|i| !keep[*i]).unwrap_or(edits.len());
-        let first_old = edits[at..end].iter().find_map(|edit| match edit {
-            Edit::Same(o, _) | Edit::Removed(o) => Some(*o),
-            Edit::Added(_) => None,
-        });
-        let first_new = edits[at..end].iter().find_map(|edit| match edit {
-            Edit::Same(_, n) | Edit::Added(n) => Some(*n),
-            Edit::Removed(_) => None,
-        });
-        lines.push(json!({
-            "kind": "hunk",
-            "old_line": first_old.map(|line| line + 1),
-            "new_line": first_new.map(|line| line + 1),
-        }));
-        for edit in &edits[at..end] {
-            lines.push(match edit {
-                Edit::Same(o, _) => json!({"kind": " ", "text": old[*o]}),
-                Edit::Removed(o) => json!({"kind": "-", "text": old[*o]}),
-                Edit::Added(n) => json!({"kind": "+", "text": new[*n]}),
-            });
-        }
-        at = end;
-    }
-    lines
-}
-
-/// Normalise two pseudocode texts and diff them.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pseudocode(
-    diff: &Diff,
-    pairs: &PairMap,
-    old: &PairSide<'_>,
-    new: &PairSide<'_>,
-    old_text: &str,
-    new_text: &str,
-    offset: usize,
-    limit: usize,
-) -> Value {
-    let labeller = Labeller {
-        diff,
-        pairs,
-        old_index: old.index,
-        new_index: new.index,
-    };
-    let mut cut = false;
-    let mut normalise = |text: &str, side: &PairSide<'_>, is_new: bool| -> Vec<String> {
-        let mut normaliser = Normaliser::new(&labeller, side, is_new);
-        let lines: Vec<String> = text
-            .lines()
-            .filter(|line| !line.starts_with("// "))
-            .take(MAX_DIFF_LINES + 1)
-            .map(|line| normaliser.line(line))
-            .collect();
-        if lines.len() > MAX_DIFF_LINES {
-            cut = true;
-        }
-        lines.into_iter().take(MAX_DIFF_LINES).collect()
-    };
-    let old_lines = normalise(old_text, old, false);
-    let new_lines = normalise(new_text, new, true);
-    let mut reply = json!({
-        "old_lines": old_lines.len(),
-        "new_lines": new_lines.len(),
-        "lines_cut_at": if cut { Some(MAX_DIFF_LINES) } else { None },
-    });
-    match line_diff(&old_lines, &new_lines) {
-        Some(edits) => {
-            let added = edits.iter().filter(|e| matches!(e, Edit::Added(_))).count();
-            let removed = edits
-                .iter()
-                .filter(|e| matches!(e, Edit::Removed(_)))
-                .count();
-            let lines = hunk_lines(&edits, &old_lines, &new_lines);
-            let total = lines.len();
-            let end = offset.saturating_add(limit).min(total);
-            reply["status"] = json!(if cut { "partial" } else { "complete" });
-            reply["equal"] = json!(added == 0 && removed == 0);
-            reply["lines_added"] = json!(added);
-            reply["lines_removed"] = json!(removed);
-            reply["total"] = json!(total);
-            reply["offset"] = json!(offset);
-            reply["hunk_lines"] = json!(lines.get(offset.min(total)..end).unwrap_or_default());
-            reply["next_offset"] = json!((end < total).then_some(end));
-        }
-        None => {
-            reply["status"] = json!("partial");
-            reply["message"] = json!(format!(
-                "The texts differ in more than {MAX_EDITS} lines; no line diff is given. Read both with decompile."
-            ));
-        }
-    }
-    reply
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn lines(text: &str) -> Vec<String> {
-        text.split(' ').map(str::to_owned).collect()
-    }
-
-    fn apply(edits: &[Edit], old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        for edit in edits {
-            match edit {
-                Edit::Same(o, n) => {
-                    assert_eq!(old[*o], new[*n]);
-                    left.push(old[*o].clone());
-                    right.push(new[*n].clone());
-                }
-                Edit::Removed(o) => left.push(old[*o].clone()),
-                Edit::Added(n) => right.push(new[*n].clone()),
-            }
-        }
-        (left, right)
-    }
-
-    #[test]
-    fn line_diff_reproduces_both_sides_with_minimal_edits() {
-        for (a, b, distance) in [
-            ("a b c a b b a", "c b a b a c", 5),
-            ("x", "x", 0),
-            ("a b", "c d", 4),
-            ("a b c d", "a c d e", 2),
-        ] {
-            let (old, new) = (lines(a), lines(b));
-            let edits = line_diff(&old, &new).unwrap();
-            let (left, right) = apply(&edits, &old, &new);
-            assert_eq!(left, old);
-            assert_eq!(right, new);
-            let changes = edits
-                .iter()
-                .filter(|e| !matches!(e, Edit::Same(..)))
-                .count();
-            assert_eq!(changes, distance, "{a} -> {b}");
-        }
-        let empty: Vec<String> = Vec::new();
-        assert_eq!(line_diff(&empty, &empty).unwrap(), Vec::new());
-        assert_eq!(
-            line_diff(&empty, &lines("a")).unwrap(),
-            vec![Edit::Added(0)]
-        );
-    }
-
-    #[test]
-    fn hunks_keep_three_lines_of_context() {
-        let old: Vec<String> = (0..20).map(|i| i.to_string()).collect();
-        let mut new = old.clone();
-        new[10] = "ten".to_owned();
-        let edits = line_diff(&old, &new).unwrap();
-        let hunks = hunk_lines(&edits, &old, &new);
-        // One header, three before, removed and added, three after.
-        assert_eq!(hunks.len(), 1 + 3 + 2 + 3);
-        assert_eq!(hunks[0]["old_line"], 8);
-        assert_eq!(hunks[4]["kind"], "-");
-        assert_eq!(hunks[5]["text"], "ten");
-    }
-
-    #[test]
-    fn address_notes_are_removed() {
-        assert_eq!(
-            strip_address_comments("f(\"a\" /* 0x56848 */, 1) /* 0xzz */"),
-            "f(\"a\", 1) /* 0xzz */"
-        );
-    }
 }

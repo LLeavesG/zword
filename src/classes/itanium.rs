@@ -322,10 +322,13 @@ fn typeinfos(image: &Image, data: &Data, symbols: &Symbols) -> (BTreeMap<u64, &'
             }
         }
     }
-    // A MinGW PE image that links the C++ runtime statically states the
-    // typeinfo classes in data alone (see [`defined_typeinfos`]); a bind or
-    // symbol that already gives an address's kind is kept.
-    if image.info.format == "pe" {
+    // A MinGW PE image (or an ELF/Mach-O image without __cxxabiv1 symbol/reloc
+    // discovery, e.g. stripped static C++ runtime) states the typeinfo classes
+    // in data alone (see [`defined_typeinfos`]); a bind or symbol that already
+    // gives an address's kind is kept.
+    if image.info.format == "pe"
+        || (matches!(image.info.format.as_str(), "elf" | "macho") && found.is_empty())
+    {
         let (structural, cut) = defined_typeinfos(data);
         truncated |= cut;
         for (address, kind) in structural {

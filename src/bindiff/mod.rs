@@ -12,10 +12,17 @@
 //! tables, string bytes. Inferred: function starts and extents, every
 //! match, similarity and classification, and the pseudocode.
 
+mod batch;
 pub(crate) mod detail;
 mod features;
+pub(crate) mod line_diff;
 mod matcher;
+pub(crate) mod pseudocode_diff;
 mod result;
+
+pub use batch::{
+    BatchOptions, DiffRowEntry, PairDecompDiff, batch_diff, diff_all_rows, diff_pair_c,
+};
 
 use std::{
     sync::Arc,
@@ -25,14 +32,15 @@ use std::{
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
-use crate::{
+pub(super) use crate::{
     function_index::{FunctionIndex, IndexStatus, NameQuery},
     image::Image,
     onecall::{self, Session, Subject, hex},
 };
 
 use features::{BuildOutcome, Features, Isa, Stored};
-use matcher::{Pair, basis, change, observed_name, source};
+pub(super) use matcher::observed_name;
+use matcher::{Pair, basis, change, source};
 use result::{Diff, SideHeader};
 
 pub const DEFAULT_LIMIT: usize = 32;
@@ -181,7 +189,7 @@ fn unsupported(message: String) -> Value {
 }
 
 /// The image of a session, or the unsupported reply.
-fn image_of(session: &Session<'_>) -> Result<std::result::Result<Arc<Image>, Value>> {
+pub(super) fn image_of(session: &Session<'_>) -> Result<std::result::Result<Arc<Image>, Value>> {
     Ok(match session.image()? {
         Ok((_, image)) => Ok(image.clone()),
         Err(message) => Err(unsupported(message.clone())),
@@ -269,6 +277,102 @@ fn causes(old: &SideHeader, new: &SideHeader, work_bound: bool) -> Vec<String> {
     causes
 }
 
+pub(super) struct PreparedDiff {
+    pub(super) diff: Diff,
+    pub(super) old_index: Arc<FunctionIndex>,
+    pub(super) new_index: Arc<FunctionIndex>,
+    pub(super) old_features: Features,
+    pub(super) new_features: Features,
+    pub(super) isa: Isa,
+}
+
+pub(super) fn prepare_diff(
+    old: &Session<'_>,
+    new: &Session<'_>,
+    use_names: bool,
+) -> Result<std::result::Result<PreparedDiff, Value>> {
+    let started = Instant::now();
+    let ms = old.budget.ms.unwrap_or(onecall::MAX_BUDGET_MS);
+    let deadline = started + Duration::from_millis(ms);
+    macro_rules! stage {
+        ($expression:expr) => {
+            match $expression? {
+                Ok(value) => value,
+                Err(reply) => return Ok(Err(reply)),
+            }
+        };
+    }
+    let old_index = stage!(old.functions(0, 2));
+    let new_index = stage!(new.functions(1, 2));
+    let (format, architecture) = (&old_index.header.format, &old_index.header.architecture);
+    if format != &new_index.header.format || architecture != &new_index.header.architecture {
+        return Ok(Err(unsupported(format!(
+            "the two builds differ in format or architecture: old is {format} {architecture}, new is {} {}",
+            new_index.header.format, new_index.header.architecture
+        ))));
+    }
+    if format == "macho" {
+        let old_image = stage!(image_of(old));
+        if let Some(encryption) = &old_image.info.encryption {
+            return Ok(Err(unsupported(format!(
+                "old build encryption ({}, cryptid {}): {}",
+                encryption.scheme, encryption.cryptid, encryption.reason
+            ))));
+        }
+        let new_image = stage!(image_of(new));
+        if let Some(encryption) = &new_image.info.encryption {
+            return Ok(Err(unsupported(format!(
+                "new build encryption ({}, cryptid {}): {}",
+                encryption.scheme, encryption.cryptid, encryption.reason
+            ))));
+        }
+    }
+    let Some(isa) = Isa::for_format(format, architecture) else {
+        return Ok(Err(unsupported(format!(
+            "the diff decodes x86-64, i386, AArch64 and ARM32 code; these builds are {format} {architecture}"
+        ))));
+    };
+    let old_features = stage!(features_of(old, &old_index, Which::Old, deadline, ms));
+    if Instant::now() >= deadline
+        && features::load(new.root, new.binary_id, new_index.index_id())?.is_absent()
+    {
+        return Ok(Err(preparing(new, "diff_features", Which::New, 0.0, ms)));
+    }
+    let new_features = stage!(features_of(new, &new_index, Which::New, deadline, ms));
+    let old_header = side_header(old, &old_index, &old_features);
+    let new_header = side_header(new, &new_index, &new_features);
+    let id = result::diff_id(&old_header, &new_header, use_names);
+    let diff = match result::load(old.root, &id)? {
+        Some(diff) => diff,
+        None => {
+            let matching = Instant::now();
+            let old_side = matcher::Side::new(&old_features, &old_index);
+            let new_side = matcher::Side::new(&new_features, &new_index);
+            let outcome = matcher::run(&old_side, &new_side, use_names);
+            let header = result::Header {
+                profile: result::DIFF_PROFILE.to_owned(),
+                causes: causes(&old_header, &new_header, outcome.work_bound_reached),
+                old: old_header,
+                new: new_header,
+                use_names,
+                counts: result::counts(&outcome),
+                rounds: outcome.rounds,
+                scores: outcome.scores,
+                match_ms: matching.elapsed().as_millis() as u64,
+            };
+            result::write(old.root, &id, header, outcome)?
+        }
+    };
+    Ok(Ok(PreparedDiff {
+        diff,
+        old_index,
+        new_index,
+        old_features,
+        new_features,
+        isa,
+    }))
+}
+
 /// Compare two builds. `old` and `new` are sessions on the two binaries;
 /// their budgets are shared: the call stops preparing at the first
 /// deadline.
@@ -296,62 +400,18 @@ pub fn diff(old: &Session<'_>, new: &Session<'_>, request: &Request) -> Result<V
         request.view != View::Pair || request.function.is_some(),
         "the pair view needs a function of the old or new build"
     );
-    let started = Instant::now();
-    let ms = old.budget.ms.unwrap_or(onecall::MAX_BUDGET_MS);
-    let deadline = started + Duration::from_millis(ms);
-    macro_rules! stage {
-        ($expression:expr) => {
-            match $expression? {
-                Ok(value) => value,
-                Err(reply) => return Ok(reply),
-            }
-        };
-    }
-    let old_index = stage!(old.functions(0, 2));
-    let new_index = stage!(new.functions(1, 2));
-    let (format, architecture) = (&old_index.header.format, &old_index.header.architecture);
-    if format != &new_index.header.format || architecture != &new_index.header.architecture {
-        return Ok(unsupported(format!(
-            "the two builds differ in format or architecture: old is {format} {architecture}, new is {} {}",
-            new_index.header.format, new_index.header.architecture
-        )));
-    }
-    let Some(isa) = Isa::for_format(format, architecture) else {
-        return Ok(unsupported(format!(
-            "the diff decodes x86-64, i386 and AArch64 code; these builds are {format} {architecture}"
-        )));
+    let prepared = match prepare_diff(old, new, request.use_names)? {
+        Ok(prepared) => prepared,
+        Err(reply) => return Ok(reply),
     };
-    let old_features = stage!(features_of(old, &old_index, Which::Old, deadline, ms));
-    if Instant::now() >= deadline
-        && features::load(new.root, new.binary_id, new_index.index_id())?.is_absent()
-    {
-        return Ok(preparing(new, "diff_features", Which::New, 0.0, ms));
-    }
-    let new_features = stage!(features_of(new, &new_index, Which::New, deadline, ms));
-    let old_header = side_header(old, &old_index, &old_features);
-    let new_header = side_header(new, &new_index, &new_features);
-    let id = result::diff_id(&old_header, &new_header, request.use_names);
-    let diff = match result::load(old.root, &id)? {
-        Some(diff) => diff,
-        None => {
-            let matching = Instant::now();
-            let old_side = matcher::Side::new(&old_features, &old_index);
-            let new_side = matcher::Side::new(&new_features, &new_index);
-            let outcome = matcher::run(&old_side, &new_side, request.use_names);
-            let header = result::Header {
-                profile: result::DIFF_PROFILE.to_owned(),
-                causes: causes(&old_header, &new_header, outcome.work_bound_reached),
-                old: old_header,
-                new: new_header,
-                use_names: request.use_names,
-                counts: result::counts(&outcome),
-                rounds: outcome.rounds,
-                scores: outcome.scores,
-                match_ms: matching.elapsed().as_millis() as u64,
-            };
-            result::write(old.root, &id, header, outcome)?
-        }
-    };
+    let PreparedDiff {
+        diff,
+        old_index,
+        new_index,
+        old_features,
+        new_features,
+        isa,
+    } = prepared;
     let context = Context {
         diff: &diff,
         old_index: &old_index,
@@ -415,7 +475,7 @@ struct Context<'a> {
     limit: usize,
 }
 
-fn clip(text: &str) -> String {
+pub(super) fn clip(text: &str) -> String {
     if text.len() <= MAX_NAME_BYTES {
         return text.to_owned();
     }
@@ -706,7 +766,7 @@ impl Context<'_> {
             new_text["pseudocode"].as_str(),
         ) {
             (Some(left), Some(right)) => {
-                let mut lines = detail::pseudocode(
+                let mut lines = pseudocode_diff::pseudocode(
                     diff,
                     &pairs,
                     &old_side,
@@ -744,3 +804,4 @@ impl Context<'_> {
         Ok(reply)
     }
 }
+

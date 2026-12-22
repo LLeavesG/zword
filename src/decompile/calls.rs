@@ -288,6 +288,12 @@ pub trait CalleeSource {
         None
     }
 
+    /// The symbol of an ARM32 ELF `.plt` stub at `address` (both imports and
+    /// defined exports), resolved for `PassSet::NATIVE_CLEANUPS`.
+    fn arm32_plt_name(&self, _address: u64) -> Option<String> {
+        None
+    }
+
     /// A Control Flow Guard dispatch the load configuration does not name
     /// starts at `address`: a routine that is `jmp rax`, or a `jmp [slot]`
     /// thunk through a [`guard_dispatch_slot`](Self::guard_dispatch_slot).
@@ -325,6 +331,12 @@ pub trait CalleeSource {
     /// A loader-authenticated Mach-O slot names the exact Darwin ARM64
     /// stack-check import and supports its documented return contract.
     fn darwin_stack_check_slot(&self, _slot: u64) -> bool {
+        false
+    }
+
+    /// Plain `arm64` unauthenticated `__got` pointer slot bound to
+    /// `___chkstk_darwin` of `/usr/lib/libSystem.B.dylib` (`PassSet::NATIVE_CLEANUPS`).
+    fn plain_darwin_stack_check_slot(&self, _slot: u64) -> bool {
         false
     }
 
@@ -1946,6 +1958,13 @@ pub struct RecoveredCall {
     /// as `/* &name */` after the argument.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arg_symbols: Vec<(u32, String)>,
+    /// Stores on `site.mem`'s chain (same-block spill writes) whose reloaded
+    /// values were folded into variadic arguments (`PassSet::NATIVE_CLEANUPS`).
+    #[serde(skip)]
+    pub(super) variadic_spill_stores: Vec<ValueId>,
+    /// Print folded variadic call arguments one per line (`PassSet::NATIVE_CLEANUPS`).
+    #[serde(skip)]
+    pub(super) multiline_variadic: bool,
     /// A Control Flow Guard dispatch whose target no table names (row 81):
     /// `carried` holds the target register, and the call is printed as a
     /// call through it, `name` naming the dispatcher in a note.
@@ -3829,6 +3848,77 @@ fn arguments(
     (args, source)
 }
 
+/// Register arguments of a verified `objc_msgSend$<selector>` stub call
+/// (`PassSet::OBJC_STUB_ARGUMENTS`): skips `x1` / `rsi` (loaded by the stub
+/// itself) without aborting at an `Unknown` gap or leaking caller `_cmd`,
+/// and stops after `x0` / `rdi` for 0-colon selectors. Beyond position 1, only
+/// contiguous `Held::Set` registers are kept so dead entry registers or FP
+/// selectors never fabricate GP arguments.
+fn objc_stub_arguments_for(
+    function: &Function,
+    site: &CallSite,
+    convention: CallConvention,
+    selector: &str,
+    callees: &dyn CalleeSource,
+    calls_at: &BTreeSet<InsnIx>,
+) -> (Vec<RecoveredArg>, Source) {
+    let registers = argument_registers(convention);
+    if registers.is_empty() {
+        return (Vec::new(), Source::Heuristic);
+    }
+    let state: Vec<Option<(&Arg, Held)>> = registers
+        .iter()
+        .map(|root| {
+            let var = register(function, root)?;
+            let arg = site
+                .args
+                .iter()
+                .find(|arg| arg.loc == ArgLoc::Register(var))?;
+            let held = held(function, arg);
+            (held != Held::Unknown).then_some((arg, held))
+        })
+        .collect();
+    let takes_extra = selector.contains(':');
+    let mut extra = Vec::new();
+    if takes_extra {
+        for entry in state.iter().skip(2) {
+            let Some((arg, Held::Set)) = *entry else {
+                break;
+            };
+            let ArgLoc::Register(var) = arg.loc;
+            extra.push(RecoveredArg {
+                place: ArgPlace::Register(var),
+                float: None,
+                value: narrow_argument(function, arg.value, calls_at),
+                confidence: Confidence::Medium,
+            });
+        }
+    }
+    let mut args = Vec::new();
+    if let Some((arg, kind)) = state.first().copied().flatten()
+        && (kind == Held::Set || !extra.is_empty())
+    {
+        let ArgLoc::Register(var) = arg.loc;
+        args.push(RecoveredArg {
+            place: ArgPlace::Register(var),
+            float: None,
+            value: narrow_argument(function, arg.value, calls_at),
+            confidence: Confidence::Medium,
+        });
+    }
+    args.extend(extra);
+    if args.is_empty()
+        && let Some(mut forwarded) =
+            read_arguments(function, &state, site, convention, callees, calls_at)
+    {
+        // Only the receiver (x0 / rdi) may be forwarded; x1 / rsi is supplied
+        // by the stub itself and must never leak the caller's _cmd.
+        forwarded.truncate(1);
+        return (forwarded, Source::Heuristic);
+    }
+    (args, Source::Heuristic)
+}
+
 /// Read widths for narrow writes, potential overlaps and the extent
 /// of stack arguments a direct callee reads.
 /// Both argument walks use the same evidence for this call.
@@ -4509,6 +4599,7 @@ pub(crate) const SYSV_VECTOR_ARGUMENTS: [&str; 8] = [
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
 ];
 
+#[allow(clippy::too_many_arguments)]
 fn describe(
     function: &Function,
     site: &CallSite,
@@ -4528,6 +4619,9 @@ fn describe(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    objc_stub_arguments: bool,
+    native_cleanups: bool,
+    canary_offsets: &[i64],
 ) -> RecoveredCall {
     let import = function
         .insns
@@ -4801,6 +4895,26 @@ fn describe(
     {
         stack.lookup = Some(&lookup);
     }
+    let objc_stub_selector = (objc_stub_arguments
+        && explicit_call_arguments
+        && contract_arg.is_none()
+        && objc_arc.is_none()
+        && matches!(
+            site.convention,
+            Some(CallConvention::Aapcs64 | CallConvention::SysvAmd64)
+        )
+        && kind == CalleeKind::Symbol
+        && prototype.is_none_or(|prototype| prototype.variadic)
+        && name.as_deref().is_some_and(|name| {
+            name.starts_with("objc_msgSend_")
+                && !matches!(
+                    name,
+                    "objc_msgSend_fpret" | "objc_msgSend_fp2ret" | "objc_msgSend_stret"
+                )
+        }))
+    .then(|| address.and_then(|target| callees.objc_selector(target)))
+    .flatten()
+    .filter(|selector| !selector.is_empty());
     let (mut args, mut arity) = if contract_arg.is_some() || objc_arc.is_some() {
         let argument = contract_arg
             .and_then(|root| register(function, root))
@@ -4817,6 +4931,10 @@ fn describe(
                 })
             });
         (argument.into_iter().collect(), Source::Summary)
+    } else if let (Some(selector), Some(convention)) =
+        (objc_stub_selector.as_deref(), site.convention)
+    {
+        objc_stub_arguments_for(function, site, convention, selector, callees, calls_at)
     } else {
         let (mut args, mut arity) = arguments(
             function,
@@ -4887,19 +5005,23 @@ fn describe(
     // Keep the candidate ABI inputs for use analysis and the recovered
     // caller signature. The selector stub does not establish the argument
     // list of the dynamically dispatched method.
-    let hide_arguments = explicit_call_arguments
+    let mut hide_arguments = explicit_call_arguments
         && contract_arg.is_none()
         && objc_arc.is_none()
-        && site.convention == Some(CallConvention::Aapcs64)
-        && kind == CalleeKind::Symbol
-        && prototype.is_none_or(|prototype| prototype.variadic)
-        && name.as_deref().is_some_and(|name| {
-            name.starts_with("objc_msgSend_")
-                && !matches!(
-                    name,
-                    "objc_msgSend_fpret" | "objc_msgSend_fp2ret" | "objc_msgSend_stret"
-                )
-        });
+        && if objc_stub_arguments {
+            objc_stub_selector.is_some()
+        } else {
+            site.convention == Some(CallConvention::Aapcs64)
+                && kind == CalleeKind::Symbol
+                && prototype.is_none_or(|prototype| prototype.variadic)
+                && name.as_deref().is_some_and(|name| {
+                    name.starts_with("objc_msgSend_")
+                        && !matches!(
+                            name,
+                            "objc_msgSend_fpret" | "objc_msgSend_fp2ret" | "objc_msgSend_stret"
+                        )
+                })
+        };
     if hide_arguments {
         arity = Source::Heuristic;
         for argument in &mut args {
@@ -4938,8 +5060,45 @@ fn describe(
         arity = Source::Prototype;
         inferred_arity = false;
     }
+    // Collect variadic outgoing stack arguments and spill-copied values on
+    // Darwin ARM64 for allowlisted selectors and literal format calls
+    // (`PassSet::NATIVE_CLEANUPS`).
+    let mut variadic_spill_stores = Vec::new();
+    let mut multiline_variadic = false;
+    let classic_objc_selector = objc_send_selector(name.as_deref(), &args, function, callees);
+    if native_cleanups
+        && declared_format == Some("macho")
+        && site.convention == Some(CallConvention::Aapcs64)
+        && contract_arg.is_none()
+        && objc_arc.is_none()
+        && !tail
+        && let Some(variadic) = fold_darwin_arm64_variadic(
+            function,
+            site,
+            frame,
+            name.as_deref(),
+            objc_stub_selector.as_deref(),
+            classic_objc_selector.as_deref(),
+            &args,
+            callees,
+            canary_offsets,
+        )
+    {
+        args = variadic.args;
+        variadic_spill_stores = variadic.spill_stores;
+        multiline_variadic = variadic.multiline;
+        hide_arguments = false;
+        arity = Source::Prototype;
+        inferred_arity = false;
+    }
+    let receiver_reg = if objc_stub_arguments && site.convention == Some(CallConvention::SysvAmd64)
+    {
+        "rdi"
+    } else {
+        "x0"
+    };
     let show_objc_receiver = hide_arguments
-        && register(function, "x0").is_some_and(|receiver| {
+        && register(function, receiver_reg).is_some_and(|receiver| {
             args.first()
                 .is_some_and(|argument| argument.place == ArgPlace::Register(receiver))
         });
@@ -4953,7 +5112,11 @@ fn describe(
                 Source::Summary if contract_arg.is_some() || objc_arc.is_some() => args.is_empty(),
                 _ => false,
             });
-    let selector = objc_send_selector(name.as_deref(), &args, function, callees);
+    let selector = if multiline_variadic || !variadic_spill_stores.is_empty() {
+        objc_send_selector(name.as_deref(), &args, function, callees)
+    } else {
+        classic_objc_selector
+    };
     let arg_classes = objc_class_arguments(name.as_deref(), &args, function, callees);
     let mut carried =
         dispatched.or_else(|| go_contract_input(function, site, name.as_deref(), callees));
@@ -5034,8 +5197,353 @@ fn describe(
         inferred,
         arg_strings,
         arg_symbols,
+        variadic_spill_stores,
+        multiline_variadic,
         cfg_dispatch: dispatched.is_some(),
     }
+}
+
+const MAX_VARIADIC_STORE_WALK: usize = 512;
+const MAX_VARIADIC_SLOTS: usize = 256;
+const MAX_FORMAT_VARIADIC_SLOTS: usize = 64;
+
+/// If `value` is a 64-bit load of a frame slot whose exact same-block `mem`
+/// chain holds a contiguous 64-bit store `(s_v)` at that same offset (with no
+/// calls, joins, unknown stores, or overlapping writes in between, and where
+/// `s_v` is not a load from mutable non-const memory), return `(s_v, spill_store_id)`.
+pub(super) fn forward_frame_spill(
+    function: &Function,
+    sp: VarId,
+    value: ValueId,
+) -> Option<(ValueId, ValueId)> {
+    let val = function.values.get(value as usize)?;
+    let Op::Load { mem, addr } = val.op else {
+        return None;
+    };
+    if val.bits != 64 {
+        return None;
+    }
+    let spill_off = entry_stack_offset(function, addr, sp)?;
+    let mut cursor = mem;
+    for _ in 0..MAX_VARIADIC_STORE_WALK {
+        let Op::Store {
+            mem_in,
+            addr: s_addr,
+            v: s_v,
+        } = function.values.get(cursor as usize)?.op
+        else {
+            return None;
+        };
+        let s_off = entry_stack_offset(function, s_addr, sp)?;
+        let s_bytes = i64::from(function.value(s_v).bits.div_ceil(8));
+        if s_off == spill_off && function.value(s_v).bits == 64 {
+            let safe = match function.value(s_v).op {
+                Op::Load { addr: src_addr, .. } => {
+                    matches!(function.value(src_addr).op, Op::Const(_))
+                }
+                _ => true,
+            };
+            return safe.then_some((s_v, cursor));
+        }
+        if s_off < spill_off.saturating_add(8) && spill_off < s_off.saturating_add(s_bytes) {
+            return None;
+        }
+        cursor = mem_in;
+    }
+    None
+}
+
+struct VariadicFold {
+    args: Vec<RecoveredArg>,
+    spill_stores: Vec<ValueId>,
+    multiline: bool,
+}
+
+fn is_nil_terminated_objc_variadic(selector: &str) -> bool {
+    matches!(
+        selector,
+        "setWithObjects:"
+            | "arrayWithObjects:"
+            | "orderedSetWithObjects:"
+            | "dictionaryWithObjectsAndKeys:"
+            | "initWithObjects:"
+            | "initWithObjectsAndKeys:"
+    )
+}
+
+fn is_format_objc_variadic(selector: &str) -> bool {
+    matches!(
+        selector,
+        "stringWithFormat:" | "initWithFormat:" | "appendFormat:"
+    )
+}
+
+fn objc_format_slot_count(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut slots = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if bytes.get(index) == Some(&b'%') {
+            index += 1;
+            continue;
+        }
+        while let Some(&b) = bytes.get(index) {
+            match b {
+                b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.' | b'\'' => index += 1,
+                b'*' | b'$' => return None,
+                _ => break,
+            }
+        }
+        while let Some(&b) = bytes.get(index) {
+            match b {
+                b'h' | b'l' | b'L' | b'q' | b'j' | b'z' | b'Z' | b't' => index += 1,
+                _ => break,
+            }
+        }
+        let conv = *bytes.get(index)?;
+        index += 1;
+        match conv {
+            b'@' | b's' | b'p' | b'c' | b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'f' | b'F'
+            | b'e' | b'E' | b'g' | b'G' => slots += 1,
+            _ => return None,
+        }
+    }
+    (slots > 0 && slots <= MAX_FORMAT_VARIADIC_SLOTS).then_some(slots)
+}
+
+fn resolve_format_text(
+    function: &Function,
+    value: ValueId,
+    callees: &dyn CalleeSource,
+) -> Option<String> {
+    match function.value(value).op {
+        Op::Const(constant) => {
+            let addr = u64::try_from(constant.get()).ok()?;
+            if let Some(super::names::AddressName::CfString(bytes)) = callees.address_name(addr) {
+                return String::from_utf8(bytes).ok();
+            }
+            let (text, wide) = callees.string_at(addr)?;
+            (!wide).then_some(text)
+        }
+        Op::Load { addr, .. } => {
+            let Op::Const(slot_c) = function.value(addr).op else {
+                return None;
+            };
+            let slot = u64::try_from(slot_c.get()).ok()?;
+            let (_, chars) = callees.constant_literals()?.const_cf_string_slot(slot)?;
+            std::str::from_utf8(chars).ok().map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_darwin_arm64_variadic(
+    function: &Function,
+    site: &CallSite,
+    frame: Option<&Frame>,
+    name: Option<&str>,
+    stub_selector: Option<&str>,
+    classic_selector: Option<&str>,
+    existing_args: &[RecoveredArg],
+    callees: &dyn CalleeSource,
+    canary_offsets: &[i64],
+) -> Option<VariadicFold> {
+    let frame = frame?;
+    let sp_at_call = site
+        .args
+        .iter()
+        .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
+        .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))?;
+    let overlaps_canary = |offset: i64| {
+        canary_offsets
+            .iter()
+            .any(|&c| c < offset.saturating_add(8) && offset < c.saturating_add(8))
+    };
+    let forward_arg = |val: ValueId, spills: &mut Vec<ValueId>| -> Option<ValueId> {
+        if let Some((orig, store_id)) = forward_frame_spill(function, frame.sp, val)
+            && let Op::Store { addr, .. } = function.value(store_id).op
+            && let Some(off) = entry_stack_offset(function, addr, frame.sp)
+        {
+            if frame.escapes(off) || overlaps_canary(off) {
+                return None;
+            }
+            spills.push(store_id);
+            return Some(orig);
+        }
+        Some(val)
+    };
+    let reg_arg = |root: &str| -> Option<RecoveredArg> {
+        let var = register(function, root)?;
+        let arg = site.args.iter().find(|arg| arg.loc == ArgLoc::Register(var))?;
+        Some(RecoveredArg {
+            place: ArgPlace::Register(var),
+            float: None,
+            value: arg.value,
+            confidence: Confidence::High,
+        })
+    };
+
+    enum Mode<'a> {
+        NilObjc(&'a str),
+        FormatObjc,
+        NSLog,
+    }
+    let is_stub = stub_selector.is_some();
+    let selector = stub_selector.or(classic_selector);
+    let mode = if let Some(sel) = selector.filter(|s| is_nil_terminated_objc_variadic(s)) {
+        Mode::NilObjc(sel)
+    } else if selector.is_some_and(is_format_objc_variadic) {
+        Mode::FormatObjc
+    } else if name == Some("NSLog") {
+        Mode::NSLog
+    } else {
+        return None;
+    };
+
+    let mut spills = Vec::new();
+    let mut fixed = Vec::new();
+    let format_value = match mode {
+        Mode::NSLog => {
+            let mut x0 = existing_args.first().copied().or_else(|| reg_arg("x0"))?;
+            x0.value = forward_arg(x0.value, &mut spills)?;
+            let fmt = x0.value;
+            fixed.push(x0);
+            Some(fmt)
+        }
+        Mode::NilObjc(_) | Mode::FormatObjc => {
+            let mut x0 = existing_args.first().copied().or_else(|| reg_arg("x0"))?;
+            x0.value = forward_arg(x0.value, &mut spills)?;
+            fixed.push(x0);
+            if !is_stub {
+                let x1 = existing_args.get(1).copied().or_else(|| reg_arg("x1"))?;
+                fixed.push(x1);
+            }
+            let mut x2 = if is_stub {
+                reg_arg("x2")?
+            } else {
+                existing_args.get(2).copied().or_else(|| reg_arg("x2"))?
+            };
+            x2.value = forward_arg(x2.value, &mut spills)?;
+            let fmt = x2.value;
+            fixed.push(x2);
+            matches!(mode, Mode::FormatObjc).then_some(fmt)
+        }
+    };
+
+    let format_slots = match mode {
+        Mode::NilObjc(_) => None,
+        Mode::FormatObjc | Mode::NSLog => {
+            let text = resolve_format_text(function, format_value?, callees)?;
+            Some(objc_format_slot_count(&text)?)
+        }
+    };
+
+    let max_slots = format_slots.unwrap_or(MAX_VARIADIC_SLOTS);
+    let mut slots: Vec<Option<ValueId>> = vec![None; max_slots];
+    let mut poisoned = vec![false; max_slots];
+    let max_end = (max_slots as i64) * 8;
+    let mut memory = site.mem;
+    for _ in 0..MAX_VARIADIC_STORE_WALK {
+        let Some(Op::Store {
+            mem_in,
+            addr,
+            v,
+        }) = function.values.get(memory as usize).map(|val| &val.op)
+        else {
+            break;
+        };
+        let Some(offset) = entry_stack_offset(function, *addr, frame.sp) else {
+            break;
+        };
+        let relative = offset.wrapping_sub(sp_at_call);
+        let bits = function.value(*v).bits;
+        let bytes = i64::from(bits.div_ceil(8));
+        let end = relative.saturating_add(bytes);
+        if relative < max_end && end > 0 {
+            let aligned_64 = relative >= 0
+                && relative % 8 == 0
+                && bits == 64
+                && frame.is_outgoing(offset, 8);
+            if aligned_64 {
+                let slot = (relative / 8) as usize;
+                if slot < max_slots && slots[slot].is_none() && !poisoned[slot] {
+                    slots[slot] = Some(*v);
+                }
+            } else {
+                let first = (relative.max(0) / 8) as usize;
+                let last = ((end.min(max_end) + 7) / 8) as usize;
+                for slot in first..last.min(max_slots) {
+                    if slots[slot].is_none() {
+                        poisoned[slot] = true;
+                    }
+                }
+            }
+        }
+        memory = *mem_in;
+    }
+
+    let slot_count = match mode {
+        Mode::NilObjc(sel) => {
+            let mut nil_index = None;
+            for index in 0..max_slots {
+                if poisoned[index] {
+                    return None;
+                }
+                let raw = slots[index]?;
+                let val = forward_frame_spill(function, frame.sp, raw)
+                    .map_or(raw, |(orig, _)| orig);
+                if matches!(function.value(val).op, Op::Const(c) if c.get() == 0) {
+                    nil_index = Some(index);
+                    break;
+                }
+            }
+            let nil_index = nil_index?;
+            if sel.ends_with("AndKeys:") && !(nil_index + 1).is_multiple_of(2) {
+                return None;
+            }
+            nil_index + 1
+        }
+        Mode::FormatObjc | Mode::NSLog => {
+            let wanted = format_slots?;
+            for index in 0..wanted {
+                if poisoned[index] || slots[index].is_none() {
+                    return None;
+                }
+            }
+            wanted
+        }
+    };
+
+    let mut args = fixed;
+    for index in 0..slot_count {
+        let place = ArgPlace::Stack {
+            offset: (index as u32) * 8,
+        };
+        let off = sp_at_call.checked_add((index as i64) * 8)?;
+        if frame.escapes(off) || overlaps_canary(off) {
+            return None;
+        }
+        let raw = slots[index]?;
+        let forwarded = forward_arg(raw, &mut spills)?;
+        args.push(RecoveredArg {
+            place,
+            float: None,
+            value: forwarded,
+            confidence: Confidence::Medium,
+        });
+    }
+    let multiline = args.len() >= 6 || slot_count >= 4;
+    Some(VariadicFold {
+        args,
+        spill_stores: spills,
+        multiline,
+    })
 }
 
 /// How many arguments the variable part of a variadic C library function
@@ -5502,7 +6010,7 @@ fn objc_send_selector(
 
 /// Decide how every call of a simplified function is shown.
 pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
-    recover_with_objc_arc(
+    recover_with_cleanups(
         function,
         callees,
         &BTreeMap::new(),
@@ -5516,6 +6024,8 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         false,
         false,
         false,
+        false,
+        false,
     )
 }
 
@@ -5524,7 +6034,8 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
 /// (`SemanticProfile::carries_registers_through_loads`). `guard_dispatch`:
 /// the profile shows a Control Flow Guard dispatch as a call through its
 /// target (`SemanticProfile::dispatches_guard_targets`).
-pub(super) fn recover_with_objc_arc(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recover_with_cleanups(
     function: &Function,
     callees: &dyn CalleeSource,
     objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
@@ -5538,8 +6049,18 @@ pub(super) fn recover_with_objc_arc(
     floats_and_saves: bool,
     cover_stores: bool,
     x64_call_evidence: bool,
+    objc_stub_arguments: bool,
+    native_cleanups: bool,
 ) -> CallTable {
     let mut table = CallTable::default();
+    let canary_offsets: Vec<i64> = if native_cleanups {
+        super::condense_canary::guard_slots_from_with(function, callees.constant_literals(), true)
+            .into_iter()
+            .map(|(_, offset)| offset)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut frames: Vec<(VarId, Frame)> = Vec::new();
     let mut frame_for = |convention: Option<CallConvention>| -> Option<usize> {
         let sp = register(function, stack_pointer(convention?)?)?;
@@ -5613,6 +6134,9 @@ pub(super) fn recover_with_objc_arc(
             floats_and_saves,
             cover_stores,
             x64_call_evidence,
+            objc_stub_arguments,
+            native_cleanups,
+            &canary_offsets,
         );
         let index = table.calls.len() as u32;
         match value {

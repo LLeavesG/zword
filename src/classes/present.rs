@@ -291,6 +291,7 @@ mod signature {
 
     use serde_json::{Value, json};
 
+    use super::super::ClassModel;
     use super::demangle::{self, ItaniumSymbol};
     use crate::{
         decompile::{
@@ -393,9 +394,18 @@ mod signature {
 
     /// The types of the `shown` parameter locations of the decompiler's
     /// declaration, in order, or why the symbol does not give them.
+    #[cfg(test)]
     pub(super) fn parameter_types(
         symbol: &ItaniumSymbol,
         shown: usize,
+    ) -> Result<Vec<Typed>, &'static str> {
+        parameter_types_in(symbol, shown, None)
+    }
+
+    pub(super) fn parameter_types_in(
+        symbol: &ItaniumSymbol,
+        shown: usize,
+        model: Option<(&ClassModel, u64)>,
     ) -> Result<Vec<Typed>, &'static str> {
         if symbol.special.is_some() {
             return Err("special_symbol");
@@ -416,8 +426,21 @@ mod signature {
                 implicit_this: true,
             }),
             // A namespace-scope function, a static member function and a
-            // non-const member function mangle alike.
-            (Some(_), false, None) => return Err("object_parameter_unknown"),
+            // non-const member function mangle alike; consult ClassModel
+            // before rejecting so known class/vtable methods get `scope*`.
+            (Some(scope), false, None) => {
+                let is_member = model.is_some_and(|(model, entry)| {
+                    model.slot_functions.contains_key(&entry) || model.class(scope).is_some()
+                });
+                if !is_member {
+                    return Err("object_parameter_unknown");
+                }
+                typed.push(Typed {
+                    spelled: format!("{scope}*"),
+                    passed: Passed::Address,
+                    implicit_this: true,
+                });
+            }
         }
         for spelled in &symbol.params {
             typed.push(Typed {
@@ -1086,7 +1109,21 @@ mod signature {
         symbol: &ItaniumSymbol,
         header: &Header<'_>,
     ) -> Result<(Vec<Typed>, bool), &'static str> {
-        let typed = parameter_types(symbol, header.names.len())?;
+        let model = if symbol.scope.is_some() && !symbol.is_const && symbol.structor.is_none() {
+            super::super::latest_model(session.binary_id).or_else(|| {
+                super::super::tools::prepared(session, false)
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .map(|(_, model)| model)
+            })
+        } else {
+            None
+        };
+        let typed = parameter_types_in(
+            symbol,
+            header.names.len(),
+            model.as_deref().map(|model| (model, entry)),
+        )?;
         let body = whole_function(session, answer, entry, artifact, lines)
             .ok_or("function_text_not_read")?;
         // The symbol says integer where the code reads memory through the
@@ -1895,6 +1932,60 @@ mod tests {
         assert_eq!(placed("_ZN2ns1fEi", 1), Err("object_parameter_unknown"));
         assert_eq!(placed("_ZN2ns1fEi", 2), Err("object_parameter_unknown"));
         assert_eq!(placed("_ZTV6Animal", 0), Err("special_symbol"));
+
+        // With ClassModel, a known class or vtable slot resolves non-const methods,
+        // while namespace functions remain `object_parameter_unknown`.
+        let mut model = super::super::ClassModel {
+            format: "macho".to_owned(),
+            architecture: "aarch64".to_owned(),
+            abi: super::super::Abi::Itanium,
+            classes: vec![super::super::Class {
+                name: "Animal".to_owned(),
+                raw_name: None,
+                demangled: true,
+                source: super::super::Source::ItaniumRtti,
+                type_info: None,
+                kind: Some("class"),
+                hierarchy: None,
+                bases: Vec::new(),
+                bases_partial: false,
+                vtables: Vec::new(),
+                derived: Vec::new(),
+                constructors: Vec::new(),
+                destructors: Vec::new(),
+                methods: Vec::new(),
+            }],
+            vtables: Vec::new(),
+            slot_functions: [(0x2000, vec![(0, 0)])].into_iter().collect(),
+            by_address: Default::default(),
+            by_name: [("Animal".to_owned(), 0)].into_iter().collect(),
+            partial_reasons: Vec::new(),
+            stores_read: false,
+            base_only: 0,
+            unsupported: None,
+        };
+        model.slot_functions.insert(0x3000, vec![(0, 1)]);
+        let non_const_method = itanium_symbol("_ZN6Animal3wagEi").unwrap();
+        let typed_by_class =
+            super::signature::parameter_types_in(&non_const_method, 2, Some((&model, 0x1000)))
+                .unwrap();
+        assert_eq!(
+            typed_by_class
+                .iter()
+                .map(|p| (p.spelled.as_str(), p.implicit_this))
+                .collect::<Vec<_>>(),
+            [("Animal*", true), ("int", false)]
+        );
+        let ns_fn = itanium_symbol("_ZN2ns1fEi").unwrap();
+        assert_eq!(
+            super::signature::parameter_types_in(&ns_fn, 1, Some((&model, 0x4000))),
+            Err("object_parameter_unknown")
+        );
+        // Virtual slot entry resolves even if scope name lookup alone wouldn't match.
+        let slot_fn = itanium_symbol("_ZN7Unknown3fooEi").unwrap();
+        let typed_by_slot =
+            super::signature::parameter_types_in(&slot_fn, 2, Some((&model, 0x3000))).unwrap();
+        assert_eq!(typed_by_slot[0].spelled, "Unknown*");
     }
 
     #[test]

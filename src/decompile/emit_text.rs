@@ -129,6 +129,8 @@ struct Line {
     call_sites: Vec<CallSiteEvidence>,
     /// What the line runs, kept only when the printer records.
     pieces: Vec<Piece>,
+    /// Pending multi-line split points: `(byte_pos, trim_preceding_space, indent_col)`.
+    breaks: Vec<(usize, bool, usize)>,
 }
 
 /// One thing a printed line runs, recorded for the mechanised check of the
@@ -232,6 +234,7 @@ impl Line {
             tokens: Vec::new(),
             call_sites: Vec::new(),
             pieces: Vec::new(),
+            breaks: Vec::new(),
         }
     }
 
@@ -518,6 +521,8 @@ struct Printer<'a> {
     limited: bool,
     call_site_evidence: bool,
     explicit_call_arguments: bool,
+    objc_stub_arguments: bool,
+    native_cleanups: bool,
     precise_noreturn: bool,
     qualified_abi_header: bool,
     /// Printed number of each variable, or zero.
@@ -829,13 +834,16 @@ enum AssignFold {
 }
 
 /// What an assignment a test reads sets: a variable, a frame slot the
-/// inferred-types layer names (by its index and width), or a field of a
-/// frame object (by the object's index and the field's offset and width).
+/// inferred-types layer names (by its index and width), a field of a
+/// frame object (by the object's index and the field's offset and width), or
+/// an element of a frame array (by the array's index, element index, and
+/// width).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FoldTarget {
     Var(VarIx),
     Slot(usize, u16),
     Field(usize, u64, u16),
+    ArrayElem(usize, u64, u16),
 }
 
 /// Whether `text` names `name` exactly once as a whole word (a frame
@@ -1016,7 +1024,8 @@ impl Printer<'_> {
         }
         self.bytes +=
             line.text.len() + 1 + line.tokens.len() * 16 + call_site_bytes(&line.call_sites);
-        if self.bytes > MAX_TEXT_BYTES - 64 || self.lines.len() >= MAX_LINES - 1 {
+        let added_lines = line.breaks.len() + 1;
+        if self.bytes > MAX_TEXT_BYTES - 64 || self.lines.len() + added_lines >= MAX_LINES {
             self.limited = true;
             self.recycle(line);
             return;
@@ -1036,19 +1045,72 @@ impl Printer<'_> {
             }
         }
         self.stats.tokens += line.tokens.len() as u32;
-        if self.record {
-            let mut pieces = std::mem::take(&mut self.hidden);
-            pieces.append(&mut line.pieces);
-            self.runs.push(pieces);
-        }
         let source = lowest.and_then(|(_, instruction)| self.span(instruction));
-        self.lines.push(SourceLine {
-            text: line.text.as_str().to_owned(),
-            source,
-            call_sites: std::mem::take(&mut line.call_sites),
-            stack_accesses: Vec::new(),
-            tokens: line.tokens.as_slice().to_vec(),
-        });
+        if line.breaks.is_empty() {
+            if self.record {
+                let mut pieces = std::mem::take(&mut self.hidden);
+                pieces.append(&mut line.pieces);
+                self.runs.push(pieces);
+            }
+            self.lines.push(SourceLine {
+                text: line.text.as_str().to_owned(),
+                source,
+                call_sites: std::mem::take(&mut line.call_sites),
+                stack_accesses: Vec::new(),
+                tokens: line.tokens.as_slice().to_vec(),
+            });
+        } else {
+            let mut breaks = std::mem::take(&mut line.breaks);
+            breaks.sort_by_key(|&(pos, _, _)| pos);
+            breaks.dedup_by_key(|b| b.0);
+            let mut segments: Vec<(usize, usize, usize)> = Vec::with_capacity(breaks.len() + 1);
+            let mut prev_start = 0usize;
+            let mut prev_col = 0usize;
+            for (pos, trim_space, col) in breaks {
+                let seg_end = if trim_space && pos > prev_start {
+                    pos - 1
+                } else {
+                    pos
+                };
+                segments.push((prev_start, seg_end, prev_col));
+                prev_start = pos;
+                prev_col = col;
+            }
+            segments.push((prev_start, line.text.len(), prev_col));
+            let call_sites = std::mem::take(&mut line.call_sites);
+            let pieces = if self.record {
+                let mut p = std::mem::take(&mut self.hidden);
+                p.append(&mut line.pieces);
+                Some(p)
+            } else {
+                None
+            };
+            for (number, (start, end, column)) in segments.into_iter().enumerate() {
+                let first = number == 0;
+                let mut text = " ".repeat(column);
+                text.push_str(&line.text[start..end]);
+                let tokens = line
+                    .tokens
+                    .iter()
+                    .filter(|token| (start..end).contains(&(token.start as usize)))
+                    .map(|token| {
+                        let mut token = token.clone();
+                        token.start = (column + token.start as usize - start) as u32;
+                        token
+                    })
+                    .collect();
+                if let Some(ref pieces) = pieces {
+                    self.runs.push(if first { pieces.clone() } else { Vec::new() });
+                }
+                self.lines.push(SourceLine {
+                    text,
+                    source: if first { source.clone() } else { None },
+                    call_sites: if first { call_sites.clone() } else { Vec::new() },
+                    stack_accesses: Vec::new(),
+                    tokens,
+                });
+            }
+        }
         self.recycle(line);
     }
 
@@ -1070,6 +1132,7 @@ impl Printer<'_> {
             line.tokens.clear();
             line.call_sites.clear();
             line.pieces.clear();
+            line.breaks.clear();
             self.spare_lines.push(line);
         }
     }
@@ -1862,7 +1925,9 @@ impl Printer<'_> {
             let pointer = if operation {
                 self.decls.pointer_loads.contains_key(&id) || self.pointer_step_of(id)
             } else {
-                (self.pointer_expression(id) && self.decls.taken_slot(id).is_none())
+                (self.pointer_expression(id)
+                    && (self.decls.taken_slot(id).is_none()
+                        || self.decls.taken_array(id) == Some(bits)))
                     || (self.tree.var(id).is_none()
                         && matches!(self.function.value(id).op, Op::Const(c) if c.get() == 0))
             };
@@ -2628,10 +2693,15 @@ impl Printer<'_> {
             && let Some((index, named)) = self.decls.taken_slot(id)
         {
             // The use-types layer: an address inside a frame object is
-            // the address of the field that starts there.
+            // the address of the field that starts there; for a frame array
+            // the base decays without `&` and an interior address is `&arr[i]`.
             let name = match self.decls.inner_fields.get(&id) {
                 Some(field) => format!("&{}.{}", named.name(), field.name()),
-                None => format!("&{}", named.name()),
+                None => match self.decls.inner_array_elems.get(&id) {
+                    Some(&elem) => format!("&{}[{elem}]", named.name()),
+                    None if self.decls.frame_arrays.contains_key(&index) => named.name(),
+                    None => format!("&{}", named.name()),
+                },
             };
             self.token(line, &name, TokenKind::Local, value.origin, value.basis);
             self.named_used[index] = true;
@@ -3151,7 +3221,7 @@ impl Printer<'_> {
             && let Some(targets) = self.decls.zero_stores.get(&id).cloned()
         {
             self.cite(line, address);
-            for (position, (index, field)) in targets.into_iter().enumerate() {
+            for (position, (index, piece)) in targets.into_iter().enumerate() {
                 let Some(named) = self.decls.named.get(index).copied() else {
                     continue;
                 };
@@ -3167,18 +3237,82 @@ impl Printer<'_> {
                     place_entity(named.place),
                     None,
                 );
-                if let Some(field) = field {
-                    line.text.push('.');
-                    self.token(
-                        line,
-                        &field.name(),
-                        TokenKind::Field,
-                        value.origin,
-                        Basis::Assumed,
-                    );
+                match piece {
+                    super::inferred_types::ZeroPiece::Slot => {}
+                    super::inferred_types::ZeroPiece::Field(field) => {
+                        line.text.push('.');
+                        self.token(
+                            line,
+                            &field.name(),
+                            TokenKind::Field,
+                            value.origin,
+                            Basis::Assumed,
+                        );
+                    }
+                    super::inferred_types::ZeroPiece::ArrayElem(elem) => {
+                        line.text.push('[');
+                        self.token(
+                            line,
+                            &elem.to_string(),
+                            TokenKind::Literal,
+                            value.origin,
+                            Basis::Assumed,
+                        );
+                        self.token(line, "]", TokenKind::Operator, value.origin, value.basis);
+                    }
                 }
                 self.named_used[index] = true;
             }
+            return;
+        }
+        // The frame-arrays layer: an element of a homogeneous frame array,
+        // `local_400[i]`; a load of fewer bits is the element's low bits,
+        // and one kept in a typed pointer is converted to it.
+        if self.inferred()
+            && !self.decls.array_elem_at.is_empty()
+            && let Some((index, elem, _, low)) = self.decls.array_element(address, bits)
+            && let Some(named) = self.decls.named.get(index)
+        {
+            if !low
+                && !self.decls.pointer_loads.contains_key(&id)
+                && self.folds_here(
+                    line,
+                    FoldTarget::ArrayElem(index, elem, bits),
+                    &[address, id],
+                )
+            {
+                self.named_used[index] = true;
+                return;
+            }
+            match self.decls.pointer_loads.get(&id) {
+                Some(&width) => self.cast(
+                    line,
+                    id,
+                    &ShortText::formatted(format_args!("uint{width}_t *")),
+                ),
+                None if low => self.cast(line, id, &type_name(bits)),
+                None => {}
+            }
+            self.cite(line, address);
+            self.token_with(
+                line,
+                &named.name(),
+                TokenKind::Local,
+                value.origin,
+                value.basis,
+                place_entity(named.place),
+                None,
+            );
+            line.text.push('[');
+            self.token(
+                line,
+                &elem.to_string(),
+                TokenKind::Literal,
+                value.origin,
+                Basis::Assumed,
+            );
+            self.token(line, "]", TokenKind::Operator, value.origin, value.basis);
+            self.named_used[index] = true;
             return;
         }
         // The use-types layer: a field of a frame object
@@ -3605,7 +3739,11 @@ impl Printer<'_> {
                     return None;
                 };
                 let bits = self.bits(v);
-                if let Some((index, field, false)) = self.decls.object_field(addr, bits) {
+                if let Some((index, elem, _, false)) = self.decls.array_element(addr, bits) {
+                    let named = self.decls.named.get(index)?;
+                    let name = format!("{}[{elem}]", named.name());
+                    (FoldTarget::ArrayElem(index, elem, bits), Some(name))
+                } else if let Some((index, field, false)) = self.decls.object_field(addr, bits) {
                     let named = self.decls.named.get(index)?;
                     let name = format!("{}.{}", named.name(), field.name());
                     (FoldTarget::Field(index, field.offset, bits), Some(name))
@@ -4109,9 +4247,17 @@ impl Printer<'_> {
                 || (call.arity == Source::Heuristic
                     && args.is_empty()
                     && !(self.valid_c && call.inferred_arity)));
+        let multiline = self.native_cleanups && call.multiline_variadic && !args.is_empty();
+        let arg_indent = line.text.bytes().take_while(|&b| b == b' ').count() + 4;
+        if multiline {
+            line.breaks.push((line.text.len(), false, arg_indent));
+        }
         for (index, arg) in args.iter().enumerate() {
             if index > 0 {
                 line.text.push_str(", ");
+                if multiline {
+                    line.breaks.push((line.text.len(), true, arg_indent));
+                }
             }
             if arg.confidence == Confidence::Low {
                 self.stats.low_confidence_arguments += 1;
@@ -4222,10 +4368,20 @@ impl Printer<'_> {
             if !args.is_empty() {
                 line.text.push(' ');
             }
-            let text = match (call.hide_arguments, args.is_empty()) {
-                (true, _) => "/* ... argument count unknown */",
-                (false, true) => "/* unknown arguments */",
-                (false, false) => "/* , more arguments unknown */",
+            let hidden =
+                (self.objc_stub_arguments && call.hide_arguments && call.args.len() > args.len())
+                    .then(|| self.format_hidden_stub_args(call, args.len()))
+                    .filter(|hidden| !hidden.is_empty());
+            let owned_text;
+            let text = if let Some(hidden) = hidden {
+                owned_text = format!("/* args: {hidden}, ... argument count unknown */");
+                owned_text.as_str()
+            } else {
+                match (call.hide_arguments, args.is_empty()) {
+                    (true, _) => "/* ... argument count unknown */",
+                    (false, true) => "/* unknown arguments */",
+                    (false, false) => "/* , more arguments unknown */",
+                }
             };
             self.token(line, text, TokenKind::Unknown, site_origin, Basis::Unknown);
         } else if unknown_arguments {
@@ -4234,7 +4390,14 @@ impl Printer<'_> {
             }
             if call.hide_arguments {
                 self.token(line, "...", TokenKind::Unknown, site_origin, Basis::Unknown);
-                line.text.push_str(" /* argument count unknown */");
+                let hidden = (self.objc_stub_arguments && call.args.len() > args.len())
+                    .then(|| self.format_hidden_stub_args(call, args.len()))
+                    .filter(|hidden| !hidden.is_empty());
+                if let Some(hidden) = hidden {
+                    let _ = write!(line.text, " /* args: {hidden}, argument count unknown */");
+                } else {
+                    line.text.push_str(" /* argument count unknown */");
+                }
             } else {
                 self.token(line, "?", TokenKind::Unknown, site_origin, Basis::Unknown);
             }
@@ -4271,6 +4434,9 @@ impl Printer<'_> {
         }
         if call.tail && !has_arguments && carried.is_none() {
             line.text.push_str("/* forwarded */");
+        }
+        if multiline {
+            line.breaks.push((line.text.len(), false, arg_indent - 4));
         }
         self.token_with(
             line,
@@ -4314,6 +4480,43 @@ impl Printer<'_> {
                 super::callees::c_identifier(via)
             );
         }
+    }
+
+    /// Format recovered `x2..x7` / `rdx..r9` arguments for an
+    /// `objc_msgSend$<selector>` stub call inside a comment-safe string.
+    fn format_hidden_stub_args(&mut self, call: &RecoveredCall, displayed_len: usize) -> String {
+        let mut parts = Vec::new();
+        for (offset, arg) in call.args[displayed_len..].iter().enumerate() {
+            let ArgPlace::Register(var) = arg.place else {
+                continue;
+            };
+            let pos = displayed_len + offset;
+            let reg = self.function.var_name(var);
+            let expr = if let Some((_, string, wide)) = call
+                .arg_strings
+                .iter()
+                .find(|(position, ..)| *position as usize == pos)
+                .filter(|_| !self.calls.constants.contains(arg.value))
+            {
+                let mut text = c_string_literal(string);
+                if *wide {
+                    text.insert(0, 'L');
+                }
+                text
+            } else {
+                let mut tmp = self.line(0);
+                self.pointer_ok = Some(arg.value);
+                self.operand(&mut tmp, arg.value, TERNARY + 1);
+                self.pointer_ok = None;
+                let rendered = strip_comments_outside_quotes(&tmp.text);
+                self.recycle(tmp);
+                rendered
+            };
+            if !expr.is_empty() {
+                parts.push(format!("{reg}={expr}"));
+            }
+        }
+        parts.join(", ")
     }
 
     /// `__effect(reg=value, ...)` of an effect intrinsic: with `.reg` for
@@ -5436,7 +5639,11 @@ impl Printer<'_> {
         let function = self.function;
         match statement {
             Stmt::MemJoin { .. } | Stmt::HiddenSave { .. } => self.hide(statement),
-            Stmt::Assign { value, .. } if self.unread_stored_swap(*value) => self.hide(statement),
+            Stmt::Assign { value, .. }
+                if self.unread_stored_swap(*value) || self.condensed.is_quiet(*value) =>
+            {
+                self.hide(statement)
+            }
             Stmt::Assign { var, value } => {
                 let source = function.value(*value);
                 let mut line = self.line(indent);
@@ -8293,6 +8500,8 @@ impl Printer<'_> {
             // The use-types layer: Darwin's guard is a variable of libSystem.
             let guard = if self.condensed.quiet_darwin_canary {
                 "__stack_chk_guard"
+            } else if self.condensed.quiet_aarch64_canary {
+                "at tpidr_el0+0x28"
             } else {
                 "at fs:0x28"
             };
@@ -8854,6 +9063,32 @@ impl Printer<'_> {
                 lines.push(line);
             }
         }
+        // The frame-arrays layer: homogeneous escaping stack arrays, one per
+        // line (`uint64_t local_400[64];`).
+        for (index, named) in self.decls.named.iter().enumerate() {
+            let Some(&array) = self.decls.frame_arrays.get(&index) else {
+                continue;
+            };
+            if !self.named_used[index] {
+                continue;
+            }
+            let mut line = self.line(1);
+            line.text.push_str(&type_name(array.bits));
+            line.text.push(' ');
+            let name = self.decls.named_name(named);
+            let entity = place_entity(named.place);
+            self.token_with(
+                &mut line,
+                &name,
+                TokenKind::Local,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+                entity,
+                None,
+            );
+            let _ = write!(line.text, "[{}];", array.count);
+            lines.push(line);
+        }
         // The stack buffers of the readable-text layer, first.
         let buffers = if self.readable_text {
             types
@@ -8977,6 +9212,50 @@ impl Printer<'_> {
 fn without_integer_cast(text: &str, bits: u16) -> Option<&str> {
     let bare = text.strip_prefix(&format!("(uint{bits}_t)"))?;
     (bare.starts_with('"') || bare.starts_with("L\"") || bare.starts_with('&')).then_some(bare)
+}
+
+/// Strip `/* ... */` comments outside quoted strings and break any residual
+/// `/*` or `*/` outside quotes so nested C comments can never be emitted.
+fn strip_comments_outside_quotes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&text[start..i]);
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            if let Some(rel_end) = text[i + 2..].find("*/") {
+                i += 2 + rel_end + 2;
+                if out.ends_with(' ') && i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+            } else {
+                out.push_str("/ *");
+                i += 2;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            out.push_str("* /");
+            i += 2;
+        } else {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out.trim().replace("*/", "* /").replace("/*", "/ *")
 }
 
 /// The number of leading lines that define types, which the printer records
@@ -9483,31 +9762,89 @@ fn emit_with(
         && emit::source_returns::unoptimized_frame(ir, summary.convention, &params);
     // The floats-and-saves layer: what lets `hide_saves` hide the saves of
     // XMM6-XMM15 and alignment pushes (`float_calls`).
-    let saves = (profile.has_floats_and_saves()
+    let x86_saves = profile.has_floats_and_saves()
         && matches!(
             summary.convention,
             Some(crate::ir::CallConvention::SysvAmd64 | crate::ir::CallConvention::MicrosoftX64)
-        ))
-    .then(|| {
-        let pushes = super::float_calls::pushes(ir, function);
-        let stack_arguments = if pushes.is_empty() {
-            Vec::new()
+        );
+    let aapcs64_restored_d = if profile.has_native_cleanups()
+        && summary.convention == Some(crate::ir::CallConvention::Aapcs64)
+    {
+        let mut mask = 0_u16;
+        for effect in ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .flat_map(|insn| &insn.effects)
+        {
+            if let crate::ir::Effect::Write {
+                destination: crate::ir::Location::Register { slice },
+                value,
+                ..
+            } = effect
+                && slice.low_bit == 0
+                && let Some(n) = slice
+                    .root
+                    .strip_prefix('v')
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .filter(|n| (8..16).contains(n))
+                && ((slice.bits == 64
+                    && matches!(
+                        value,
+                        crate::ir::Value::Read { location }
+                            if matches!(&**location, crate::ir::Location::Memory { bits: 64, .. })
+                    ))
+                    || (slice.bits == 128
+                        && matches!(
+                            value,
+                            crate::ir::Value::Extend {
+                                value: inner,
+                                bits: 128,
+                                signed: false,
+                            } if matches!(
+                                &**inner,
+                                crate::ir::Value::Read { location }
+                                    if matches!(&**location, crate::ir::Location::Memory { bits: 64, .. })
+                            )
+                        )))
+            {
+                mask |= 1 << n;
+            }
+        }
+        mask
+    } else {
+        0
+    };
+    let saves = (x86_saves || aapcs64_restored_d != 0).then(|| {
+        let (pushes, stack_arguments) = if x86_saves {
+            let pushes = super::float_calls::pushes(ir, function);
+            let stack_arguments = if pushes.is_empty() {
+                Vec::new()
+            } else {
+                calls
+                    .calls
+                    .iter()
+                    .flat_map(|call| &call.args)
+                    .filter(|arg| matches!(arg.place, super::calls::ArgPlace::Stack { .. }))
+                    .map(|arg| arg.value)
+                    .collect()
+            };
+            (pushes, stack_arguments)
         } else {
-            calls
-                .calls
-                .iter()
-                .flat_map(|call| &call.args)
-                .filter(|arg| matches!(arg.place, super::calls::ArgPlace::Stack { .. }))
-                .map(|arg| arg.value)
-                .collect()
+            (Vec::new(), Vec::new())
         };
         emit::FrameSaves {
-            unwound: summary.saved_vectors,
+            unwound: if x86_saves {
+                summary.saved_vectors
+            } else {
+                None
+            },
             pushes,
             stack_arguments,
+            aapcs64_restored_d,
         }
     });
-    let mut tree = emit::build_shaped(
+    let mut tree = emit::build_shaped_with_cleanups(
         function,
         calls,
         summary.convention,
@@ -9523,6 +9860,7 @@ fn emit_with(
         profile.has_lane_loads(),
         saves.as_ref(),
         profile.has_frame_index_aliases(),
+        profile.has_native_cleanups(),
     )?;
     // The source-conditions layer: a rotated loop of an optimized frame
     // whose test holds where it is entered is the `while` it runs as. An
@@ -9573,13 +9911,15 @@ fn emit_with(
             LiftStatus::Opaque => coverage.rendered_opaque += 1,
         }
     }
-    let condensed = condense::plan(
+    let condensed = condense::plan_with(
         function,
         calls,
         &tree,
         summary.convention,
         profile.has_use_types(),
         profile.has_lane_loads(),
+        profile.has_native_cleanups(),
+        profile.has_native_cleanups(),
     );
     let rendered = types.map(|types| {
         types.for_tree(function, calls, &tree, &|id: ValueId| {
@@ -9731,6 +10071,8 @@ fn emit_with(
                     .has_slot_types()
                     .then_some(&library_slot as &dyn Fn(i64) -> Option<_>),
                 effect_operands: profile.has_frame_effect_operands(),
+                frame_arrays: profile.has_frame_arrays(),
+                aarch64_tls_canary: profile.has_native_cleanups(),
             }),
             profile.has_exact_casts(),
             // The struct-types layer names its structures after the entry.
@@ -9884,6 +10226,8 @@ fn emit_with(
             limited: false,
             call_site_evidence: profile.has_call_site_evidence(),
             explicit_call_arguments: profile.has_explicit_call_arguments(),
+            objc_stub_arguments: profile.has_objc_stub_arguments(),
+            native_cleanups: profile.has_native_cleanups(),
             precise_noreturn: profile.has_precise_noreturn(),
             qualified_abi_header: profile.has_qualified_abi_header(),
             names: vec![0; tree.vars.len()],
@@ -10228,6 +10572,39 @@ fn emit_with(
             role: format!(
                 "a frame object of {:#x} bytes whose address is let go of; every access inside it is a field at a constant offset",
                 layout.size
+            ),
+        });
+    }
+    // The frame-arrays layer: the homogeneous escaping frame arrays, each
+    // labelled inferred with its element type and count.
+    let mut arrays: Vec<(usize, super::inferred_types::FrameArray)> = decls
+        .frame_arrays
+        .iter()
+        .map(|(&slot, &array)| (slot, array))
+        .collect();
+    arrays.sort_unstable_by_key(|&(slot, _)| slot);
+    for (slot, array) in arrays {
+        let Some(named) = decls.named.get(slot) else {
+            continue;
+        };
+        let report = library_types.get_or_insert_with(|| super::library_types::LibraryTypes {
+            basis: "inferred".to_owned(),
+            ..super::library_types::LibraryTypes::default()
+        });
+        if report.inferred.len() >= super::library_types::MAX_REPORTED {
+            break;
+        }
+        let ty = format!("{}[{}]", type_name(array.bits), array.count);
+        let bytes = array.count * u64::from(array.bits / 8);
+        report.inferred.push(super::library_types::TypedName {
+            name: named.name(),
+            kind: "local".to_owned(),
+            c_type: ty.clone(),
+            ty,
+            source: "inferred_from_use".to_owned(),
+            via: Vec::new(),
+            role: format!(
+                "a frame array of {bytes:#x} bytes whose address is let go of; every access inside it is an aligned element"
             ),
         });
     }

@@ -127,6 +127,10 @@ impl Decoded {
         self.flow
     }
 
+    pub(crate) fn instruction(&self) -> Option<&Instruction> {
+        self.instruction.as_ref().ok()
+    }
+
     pub(crate) fn direct_target(&self, address: u64) -> Option<u64> {
         let branch = self.direct?;
         let pc = (u32::try_from(address).ok()?.wrapping_add(branch.pc_bias))

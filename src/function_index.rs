@@ -2082,8 +2082,21 @@ fn build_index(
     // whose body is one jump through a named import slot, and a compiler
     // runtime helper recognized by its exact leading bytes.
     let helpers = helper_signatures(isa, &image.info.format);
+    let mut plt_defined_slots: BTreeMap<u64, String> = BTreeMap::new();
+    if image.info.format == "elf"
+        && let Ok(jump_slots) = image.elf_jump_slot_names()
+    {
+        for (slot, sym_name) in jump_slots {
+            if !import_slots.contains_key(&slot)
+                && let Some(bounded) = bounded_name(&sym_name)
+            {
+                plt_defined_slots.entry(slot).or_insert(bounded);
+            }
+        }
+    }
+
     if let Some(isa) = isa
-        && (!import_slots.is_empty() || !helpers.is_empty())
+        && (!import_slots.is_empty() || !plt_defined_slots.is_empty() || !helpers.is_empty())
     {
         let named: std::collections::HashSet<u64> = names
             .iter()
@@ -2092,18 +2105,25 @@ fn build_index(
             .collect();
         let mut window = CodeWindow::new(image);
         let mut thunks = Vec::new();
+        let mut defined_thunks = Vec::new();
         let mut recognized = Vec::new();
         for (&address, function) in functions.iter_mut() {
             if named.contains(&address) {
                 continue;
             }
             let bytes = window.get(address, MAX_HELPER_SIGNATURE_BYTES);
-            if let Some(slot) = thunk_slot(isa, address, bytes)
-                && let Some(&import) = import_slots.get(&slot)
-            {
-                function.evidence |= evidence::IMPORT_THUNK;
-                thunks.push((address, import));
-            } else if let Some((_, name)) = helpers
+            if let Some(slot) = thunk_slot(isa, address, bytes) {
+                if let Some(&import) = import_slots.get(&slot) {
+                    function.evidence |= evidence::IMPORT_THUNK;
+                    thunks.push((address, import));
+                    continue;
+                } else if let Some(sym) = plt_defined_slots.get(&slot) {
+                    function.evidence |= evidence::IMPORT_THUNK;
+                    defined_thunks.push((address, format!("{sym}@plt")));
+                    continue;
+                }
+            }
+            if let Some((_, name)) = helpers
                 .iter()
                 .find(|(signature, _)| bytes.starts_with(signature))
             {
@@ -2115,6 +2135,15 @@ fn build_index(
             names.push(PendingName {
                 name: names[import].name.clone(),
                 detail: names[import].detail.clone(),
+                inferred_from: None,
+                address,
+                kind: NameKind::ImportThunk,
+            });
+        }
+        for (address, name) in defined_thunks {
+            names.push(PendingName {
+                name,
+                detail: None,
                 inferred_from: None,
                 address,
                 kind: NameKind::ImportThunk,

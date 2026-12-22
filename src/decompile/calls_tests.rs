@@ -2730,3 +2730,217 @@ fn arm32_tail_calls_take_aapcs32_from_schema_61_only() {
         Some(CallConvention::SysvAmd64)
     );
 }
+
+#[test]
+fn darwin_arm64_variadic_folds_only_when_proven_and_allowlisted() {
+    use crate::decompile::literals::{LiteralSource, StringWindow};
+    use crate::decompile::names::AddressName;
+    use crate::decompile::{pipeline, profile};
+    use crate::decompile::ssa_build::BuildOptions;
+
+    struct ObjcVariadicEnv;
+    impl CalleeSource for ObjcVariadicEnv {
+        fn name(&self, address: u64) -> Option<String> {
+            match address {
+                0x9000 => Some("objc_msgSend_setWithObjects".to_owned()),
+                0x9100 => Some("objc_msgSend_unknownWithObjects".to_owned()),
+                0x9200 => Some("objc_msgSend_stringWithFormat".to_owned()),
+                0x9300 => Some("escape_helper".to_owned()),
+                _ => None,
+            }
+        }
+        fn objc_selector(&self, slot: u64) -> Option<String> {
+            match slot {
+                0x9000 => Some("setWithObjects:".to_owned()),
+                0x9100 => Some("unknownWithObjects:".to_owned()),
+                0x9200 => Some("stringWithFormat:".to_owned()),
+                _ => None,
+            }
+        }
+        fn objc_class_ref(&self, slot: u64) -> Option<String> {
+            (slot == 0x50000).then(|| "NSSet".to_owned())
+        }
+        fn address_name(&self, address: u64) -> Option<AddressName> {
+            match address {
+                0x55000 => Some(AddressName::CfString(b"%@ %d".to_vec())),
+                0x55010 => Some(AddressName::CfString(b"%1$@ %2$d".to_vec())),
+                _ => None,
+            }
+        }
+        fn constant_literals(&self) -> Option<&dyn LiteralSource> {
+            Some(self)
+        }
+    }
+    impl LiteralSource for ObjcVariadicEnv {
+        fn string_window(&self, _address: u64, _max: usize) -> Option<StringWindow> {
+            None
+        }
+        fn data_symbol(&self, _address: u64) -> Option<(u64, String)> {
+            None
+        }
+        fn objc_data_name(&self, address: u64) -> Option<String> {
+            (address == 0x50000).then(|| "OBJC_CLASS___NSSet".to_owned())
+        }
+        fn const_cf_string_slot(&self, slot: u64) -> Option<(u64, &[u8])> {
+            match slot {
+                0x60000 => Some((0x70000, b"a")),
+                0x60008 => Some((0x70008, b"b")),
+                0x60010 => Some((0x70010, b"c")),
+                0x60018 => Some((0x70018, b"d")),
+                _ => None,
+            }
+        }
+    }
+
+    let run_arm64_macho = |ir: &FunctionIr, prof: &'static profile::SemanticProfile| {
+        let out = pipeline::native(
+            ir.clone(),
+            Some(side("macho", "aarch64")),
+            prof,
+            &BuildOptions {
+                call_results: true,
+                ..Default::default()
+            },
+            &ObjcVariadicEnv,
+        );
+        out.decompilation.text()
+    };
+
+    let call_to = |address: u64| Effect::AbiCall {
+        target: ControlTarget::Direct { address },
+        convention: CallConvention::Aapcs64,
+        link_address: Some(0x1050),
+        go_evidence: None,
+    };
+
+    // Positive A: allowlisted `setWithObjects:` with spilled values copied onto `[sp+0..+24]`, 0 sentinel.
+    let positive_a = program(vec![
+        store(based("sp", -0x40), load(absolute(0x50000))),
+        store(based("sp", -0x38), load(absolute(0x60000))),
+        store(based("sp", -0x30), load(absolute(0x60008))),
+        store(based("sp", -0x28), load(absolute(0x60010))),
+        store(based("sp", -0x20), load(absolute(0x60018))),
+        store(based("sp", 0), load(based("sp", -0x30))),
+        store(based("sp", 8), load(based("sp", -0x28))),
+        store(based("sp", 0x10), load(based("sp", -0x20))),
+        store(based("sp", 0x18), constant(0)),
+        write("x0", load(based("sp", -0x40))),
+        write("x2", load(based("sp", -0x38))),
+        set("x3", 0xdead),
+        call_to(0x9000),
+        ret(),
+    ]);
+    let legacy = run_arm64_macho(&positive_a, profile::before_native_cleanups());
+    assert!(legacy.contains("argument count unknown"), "{legacy}");
+    let clean = run_arm64_macho(
+        &positive_a,
+        profile::with_native_cleanups(profile::current()),
+    );
+    assert!(!clean.contains("argument count unknown"), "{clean}");
+    assert!(clean.contains("objc_msgSend_setWithObjects("), "{clean}");
+    assert!(clean.contains("OBJC_CLASS___NSSet"), "{clean}");
+    assert!(clean.contains("/* NSSet */"), "{clean}");
+    assert!(clean.contains("CFSTR(\"d\")"), "{clean}");
+    assert!(!clean.contains("0xdead"), "{clean}");
+    assert!(
+        clean.lines().filter(|l| !l.starts_with("//")).all(|l| !l.contains("local_")),
+        "spills should be hidden:\n{clean}"
+    );
+
+    // Negative 1: missing `0` sentinel stays hidden/unfolded.
+    let no_nil = program(vec![
+        store(based("sp", 0), load(absolute(0x60008))),
+        store(based("sp", 8), constant(7)),
+        write("x0", load(absolute(0x50000))),
+        write("x2", load(absolute(0x60000))),
+        call_to(0x9000),
+        ret(),
+    ]);
+    let no_nil_txt = run_arm64_macho(&no_nil, profile::with_native_cleanups(profile::current()));
+    assert!(no_nil_txt.contains("argument count unknown"), "{no_nil_txt}");
+
+    // Negative 2: non-allowlisted selector stays unfolded even with `0`.
+    let non_allowlisted = program(vec![
+        store(based("sp", 0), load(absolute(0x60008))),
+        store(based("sp", 8), constant(0)),
+        write("x0", load(absolute(0x50000))),
+        write("x2", load(absolute(0x60000))),
+        call_to(0x9100),
+        ret(),
+    ]);
+    let non_allow_txt = run_arm64_macho(
+        &non_allowlisted,
+        profile::with_native_cleanups(profile::current()),
+    );
+    assert!(
+        non_allow_txt.contains("argument count unknown"),
+        "{non_allow_txt}"
+    );
+
+    // Negative 3: spill slot later read by live code keeps the spill store printed!
+    let live_spill_use = program(vec![
+        store(based("sp", -0x30), load(absolute(0x60008))),
+        store(based("sp", 0), load(based("sp", -0x30))),
+        store(based("sp", 8), constant(0)),
+        write("x0", load(absolute(0x50000))),
+        write("x2", load(absolute(0x60000))),
+        call_to(0x9000),
+        store(absolute(0x80000), load(based("sp", -0x30))),
+        ret(),
+    ]);
+    let live_spill_txt = run_arm64_macho(
+        &live_spill_use,
+        profile::with_native_cleanups(profile::current()),
+    );
+    assert!(live_spill_txt.contains("g_80000"), "{live_spill_txt}");
+    assert!(
+        live_spill_txt.contains("local_30"),
+        "live spill must remain visible:\n{live_spill_txt}"
+    );
+
+    // Positive B: literal format-string variadic (`CFSTR("%@ %d")`).
+    let fmt_ok = program(vec![
+        store(based("sp", 0), load(absolute(0x60000))),
+        store(based("sp", 8), constant(42)),
+        write("x0", load(absolute(0x50000))),
+        write("x2", constant(0x55000)),
+        call_to(0x9200),
+        ret(),
+    ]);
+    let fmt_txt = run_arm64_macho(&fmt_ok, profile::with_native_cleanups(profile::current()));
+    assert!(!fmt_txt.contains("argument count unknown"), "{fmt_txt}");
+    assert!(fmt_txt.contains("0x2a"), "{fmt_txt}");
+
+    // Negative 4: positional format specifier (`%1$@`) stays unfolded.
+    let fmt_positional = program(vec![
+        store(based("sp", 0), load(absolute(0x60000))),
+        store(based("sp", 8), constant(42)),
+        write("x0", load(absolute(0x50000))),
+        write("x2", constant(0x55010)),
+        call_to(0x9200),
+        ret(),
+    ]);
+    let pos_txt = run_arm64_macho(
+        &fmt_positional,
+        profile::with_native_cleanups(profile::current()),
+    );
+    assert!(pos_txt.contains("argument count unknown"), "{pos_txt}");
+
+    // Negative 5: escaping spill slot stays unfolded.
+    let escaping_spill = program(vec![
+        write("x0", add(read("sp"), constant((-0x30_i64) as u64))),
+        call_to(0x9300),
+        store(based("sp", -0x30), load(absolute(0x60008))),
+        store(based("sp", 0), load(based("sp", -0x30))),
+        store(based("sp", 8), constant(0)),
+        write("x0", load(absolute(0x50000))),
+        write("x2", load(absolute(0x60000))),
+        call_to(0x9000),
+        ret(),
+    ]);
+    let esc_txt = run_arm64_macho(
+        &escaping_spill,
+        profile::with_native_cleanups(profile::current()),
+    );
+    assert!(esc_txt.contains("argument count unknown"), "{esc_txt}");
+}

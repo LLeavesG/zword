@@ -411,8 +411,10 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
     );
     assert_eq!(
         unverified.profile,
-        profile::with_slot_layers(profile::with_tail_jumps(profile::with_arm_operands(
-            profile::with_expressions(previous.profile)
+        profile::with_native_cleanups(profile::with_frame_arrays(profile::with_table_literals(
+            profile::with_objc_stub_arguments(profile::with_slot_layers(profile::with_tail_jumps(
+                profile::with_arm_operands(profile::with_expressions(previous.profile))
+            )))
         )))
     );
     assert_eq!(
@@ -526,4 +528,128 @@ fn a_stored_graph_selects_the_stack_check_profile_the_image_names_select() {
         let without = profile::for_graph_with_callees(profile::current(), &graph, &NoCallees);
         assert_eq!(selected != without, verified);
     }
+}
+
+#[test]
+fn plain_arm64_inline_stack_check_recovers_contract_only_with_native_cleanups() {
+    use crate::analysis::{
+        AnalysisStatus, Block, BoundaryConfidence, FunctionGraph, InstructionRecord, Limits,
+    };
+    use crate::decompile::calls::CalleeSource;
+    use crate::decompile::hir::{ArgLoc, Op, RetLoc, Target, Terminator};
+    use crate::decompile::{pipeline, profile};
+
+    const ENTRY: u64 = 0x10025c258;
+    const SLOT: u64 = 0x100300010;
+    // adrp x16, #0x100300000 (from 0x10025c268: pages = 0xa4 -> adrp x16, 0xa4000 = 0x9000_0530)
+    // ldr x16, [x16, #0x10] -> imm12 = 2 -> 0xf940_0a10
+    // blr x16 -> 0xd63f_0200
+    let plain_words: [u32; 3] = [0x9000_0530, 0xf940_0a10, 0xd63f_0200];
+    let words = [
+        (0xaa1e_03f3_u32, "next"), // mov x19, x30
+        (0xf940_2009_u32, "next"), // ldr x9, [x0,#0x40]
+        (0x9100_3d28_u32, "next"), // add x8, x9, #15
+        (0x927c_ed08_u32, "next"), // and x8, x8, #~15
+        (plain_words[0], "next"),
+        (plain_words[1], "next"),
+        (plain_words[2], "indirect_call"),
+        (0x9100_03e9_u32, "next"),   // mov x9, sp
+        (0xcb08_0120_u32, "next"),   // sub x0, x9, x8
+        (0xd65f_0260_u32, "return"), // ret x19
+    ];
+    let call_pc = ENTRY + 24;
+    let instructions = words
+        .into_iter()
+        .enumerate()
+        .map(|(index, (word, flow))| {
+            let address = ENTRY + index as u64 * 4;
+            InstructionRecord {
+                address,
+                size: 4,
+                bytes: crate::analysis::RecordBytes::from_hex(&format!(
+                    "{:08x}",
+                    word.swap_bytes()
+                ))
+                .unwrap(),
+                text: String::new(),
+                flow: flow.to_owned().into(),
+                successors: if flow == "return" {
+                    smallvec::SmallVec::new()
+                } else {
+                    smallvec::smallvec![address + 4]
+                },
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            }
+        })
+        .collect();
+    let graph = FunctionGraph {
+        schema_version: 1,
+        stage: String::new(),
+        format: "macho".to_owned(),
+        architecture: "aarch64".to_owned(),
+        arm_mode: None,
+        entry: ENTRY,
+        limits: Limits {
+            max_instructions: 64,
+            max_blocks: 8,
+        },
+        status: AnalysisStatus::Partial,
+        boundary_confidence: BoundaryConfidence::Verified,
+        instruction_count: words.len(),
+        blocks: vec![Block {
+            start: ENTRY,
+            instructions,
+            successors: smallvec::SmallVec::new(),
+        }],
+        exception_cleanup: None,
+        call_targets: Vec::new(),
+        warnings: vec![format!("unresolved indirect call at 0x{call_pc:x}")],
+    };
+    struct PlainImports;
+    impl CalleeSource for PlainImports {
+        fn plain_darwin_stack_check_slot(&self, slot: u64) -> bool {
+            slot == SLOT
+        }
+
+        fn slot_name(&self, slot: u64) -> Option<String> {
+            (slot == SLOT).then(|| "___chkstk_darwin".to_owned())
+        }
+    }
+    // Without NATIVE_CLEANUPS, plain arm64 inline ___chkstk_darwin stays unverified.
+    let legacy_ctx = pipeline::Context::for_profile(profile::before_native_cleanups());
+    let legacy_out = pipeline::run_with(&graph, &legacy_ctx, &PlainImports);
+    let legacy_fn = legacy_out.ssa.hir().expect("legacy HIR");
+    assert!(legacy_fn.values.iter().all(|v| match &v.op {
+        Op::Call(site) => site.darwin_stack_check(legacy_fn).is_none(),
+        _ => true,
+    }));
+
+    // With NATIVE_CLEANUPS, ___chkstk_darwin contract applies and preserves x8.
+    let clean_ctx = pipeline::Context::for_profile(profile::with_native_cleanups(profile::current()));
+    let clean_out = pipeline::run_with(&graph, &clean_ctx, &PlainImports);
+    let function = clean_out.ssa.hir().expect("clean HIR");
+    let site = function
+        .values
+        .iter()
+        .find_map(|v| match &v.op {
+            Op::Call(site) => Some(site),
+            _ => None,
+        })
+        .expect("call site");
+    assert!(matches!(site.target, Target::Indirect { .. }));
+    assert_eq!(site.darwin_stack_check(function), Some(SLOT));
+    let [arg] = site.args.as_slice() else {
+        panic!("expected single x9 argument, got {:?}", site.args);
+    };
+    assert_eq!(arg.loc, ArgLoc::Register(
+        function.vars.iter().position(|v| function.var_is(0, "") || matches!(&v.variable, crate::ssa::Variable::Register { root } if root == "x9")).unwrap() as u16
+    ));
+    let Terminator::Return { values, .. } = &function.blocks[0].term else {
+        panic!("expected return terminator");
+    };
+    assert!(values.iter().any(|(loc, _)| matches!(loc, RetLoc::Integer(_))));
 }

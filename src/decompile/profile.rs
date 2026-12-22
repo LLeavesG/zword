@@ -501,6 +501,25 @@ impl PassSet {
     /// Bit 115. A frame object whose address known prototypes take as one
     /// structure is declared with that type.
     pub const NAMED_OBJECTS: Self = Self(1 << 107);
+    /// Bit 116. Recover register arguments passed through verified Mach-O
+    /// `objc_msgSend$<sel>` stubs (beyond the skipped `x1`/`rsi` selector
+    /// slot) and resolve read-only `__DATA_CONST,__const` rebased `CFString`
+    /// pointer slots.
+    pub const OBJC_STUB_ARGUMENTS: Self = Self(1 << 108);
+    /// Bit 117. Cache constant literal lookups by unique address and
+    /// decouple the raw section byte-scan budget from zero-I/O table
+    /// lookups (`literals`, `names`).
+    pub const TABLE_LITERALS: Self = Self(1 << 109);
+    /// Bit 118. Represent homogeneous aligned escaping stack objects as C
+    /// arrays (`FrameArray`) and stop escaping stack objects before
+    /// trailing silent canary/callee-saved slots.
+    pub const FRAME_ARRAYS: Self = Self(1 << 110);
+    /// Bit 119. Wave-2 cleanups and ABI recoveries: ELF PLT demangling /
+    /// defined GLOB_DAT naming, ARM32 ELF32 PLT resolution, AArch64 TLS
+    /// stack canary folding, AAPCS64 d8-d15 save hiding, standard arm64
+    /// `BL ___chkstk_darwin`, Mach-O `__objc_ivar`/`__objc_classrefs` naming,
+    /// and strictly guarded Darwin ARM64 variadic stack-slot folding.
+    pub const NATIVE_CLEANUPS: Self = Self(1 << 111);
     /// Bit 123. Pointer argument evidence across x86-64 calls.
     pub const CALL_POINTERS: Self = Self(1 << 115);
     /// Bit 124. The width an x86-64 callee reads of a register it is
@@ -1192,6 +1211,22 @@ impl SemanticProfile {
         self.passes.contains(PassSet::NAMED_OBJECTS)
     }
 
+    pub(crate) const fn has_objc_stub_arguments(&self) -> bool {
+        self.passes.contains(PassSet::OBJC_STUB_ARGUMENTS)
+    }
+
+    pub(crate) const fn has_table_literals(&self) -> bool {
+        self.passes.contains(PassSet::TABLE_LITERALS)
+    }
+
+    pub(crate) const fn has_frame_arrays(&self) -> bool {
+        self.passes.contains(PassSet::FRAME_ARRAYS)
+    }
+
+    pub(crate) const fn has_native_cleanups(&self) -> bool {
+        self.passes.contains(PassSet::NATIVE_CLEANUPS)
+    }
+
     pub(crate) const fn has_call_pointers(&self) -> bool {
         self.passes.contains(PassSet::CALL_POINTERS)
     }
@@ -1617,6 +1652,10 @@ const POINTER_SLOT_OFFSETS: ProfileId = SLOT_TYPES_PROFILE_OFFSET | BYTE_ACCESS_
 /// Bits 114 and 115 stand over the layers above, whatever their numbers.
 const ARGUMENT_SLOTS_PROFILE_OFFSET: ProfileId = 1 << 114;
 const NAMED_OBJECTS_PROFILE_OFFSET: ProfileId = 1 << 115;
+const OBJC_STUB_ARGUMENTS_PROFILE_OFFSET: ProfileId = 1 << 116;
+const TABLE_LITERALS_PROFILE_OFFSET: ProfileId = 1 << 117;
+const FRAME_ARRAYS_PROFILE_OFFSET: ProfileId = 1 << 118;
+pub(crate) const NATIVE_CLEANUPS_PROFILE_OFFSET: ProfileId = 1 << 119;
 const SLOT_TYPE_OFFSETS: ProfileId = ARGUMENT_SLOTS_PROFILE_OFFSET | NAMED_OBJECTS_PROFILE_OFFSET;
 /// The x86-64 type layers above the ARM32 byte runs. A sweep takes them as
 /// one key.
@@ -1673,7 +1712,11 @@ const RENDERING_OFFSETS: ProfileId = EXPRESSION_OFFSETS
     | X64_ARGUMENT_OFFSETS
     | BYTE_RUNS_PROFILE_OFFSET
     | X64_LOCAL_TYPE_OFFSETS
-    | SLOT_TYPE_OFFSETS;
+    | SLOT_TYPE_OFFSETS
+    | OBJC_STUB_ARGUMENTS_PROFILE_OFFSET
+    | TABLE_LITERALS_PROFILE_OFFSET
+    | FRAME_ARRAYS_PROFILE_OFFSET
+    | NATIVE_CLEANUPS_PROFILE_OFFSET;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
@@ -2366,6 +2409,18 @@ fn lazy_twin_shared(
         }
         if lazy & NAMED_OBJECTS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::NAMED_OBJECTS);
+        }
+        if lazy & OBJC_STUB_ARGUMENTS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::OBJC_STUB_ARGUMENTS);
+        }
+        if lazy & TABLE_LITERALS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::TABLE_LITERALS);
+        }
+        if lazy & FRAME_ARRAYS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::FRAME_ARRAYS);
+        }
+        if lazy & NATIVE_CLEANUPS_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::NATIVE_CLEANUPS);
         }
         if lazy & CODE_ADDRESSES_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::CODE_ADDRESSES);
@@ -3786,11 +3841,15 @@ pub(crate) fn before_unwind_owners() -> &'static SemanticProfile {
 pub(crate) fn before_frame_cursors() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        // Bits 111, 112, 114 and 115 stand over the bits from 120 on.
+        // Bits 111, 112, 114, 115, 116, 117 and 118 stand over the bits from 120 on.
         RENDERING_OFFSETS
             & (FRAME_CURSORS_PROFILE_OFFSET - 1)
             & !POINTER_SLOT_OFFSETS
-            & !SLOT_TYPE_OFFSETS,
+            & !SLOT_TYPE_OFFSETS
+            & !OBJC_STUB_ARGUMENTS_PROFILE_OFFSET
+            & !TABLE_LITERALS_PROFILE_OFFSET
+            & !FRAME_ARRAYS_PROFILE_OFFSET
+            & !NATIVE_CLEANUPS_PROFILE_OFFSET,
         0,
     )
 }
@@ -3918,6 +3977,47 @@ pub(crate) fn with_named_objects(base: &'static SemanticProfile) -> &'static Sem
     with_offsets(base, NAMED_OBJECTS_PROFILE_OFFSET, 0)
 }
 
+#[cfg(test)]
+pub(crate) fn before_objc_stub_arguments() -> &'static SemanticProfile {
+    with_named_objects(before_named_objects())
+}
+
+#[cfg(test)]
+pub(crate) fn with_objc_stub_arguments(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, OBJC_STUB_ARGUMENTS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_table_literals() -> &'static SemanticProfile {
+    with_offsets(
+        before_objc_stub_arguments(),
+        OBJC_STUB_ARGUMENTS_PROFILE_OFFSET,
+        0,
+    )
+}
+
+pub(crate) fn with_table_literals(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, TABLE_LITERALS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_frame_arrays() -> &'static SemanticProfile {
+    with_table_literals(before_table_literals())
+}
+
+pub(crate) fn with_frame_arrays(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, FRAME_ARRAYS_PROFILE_OFFSET, 0)
+}
+
+#[cfg(test)]
+pub(crate) fn before_native_cleanups() -> &'static SemanticProfile {
+    with_frame_arrays(before_frame_arrays())
+}
+
+pub(crate) fn with_native_cleanups(base: &'static SemanticProfile) -> &'static SemanticProfile {
+    with_offsets(base, NATIVE_CLEANUPS_PROFILE_OFFSET, 0)
+}
+
 fn without_rendering(base: &'static SemanticProfile) -> &'static SemanticProfile {
     with_offsets(base, 0, RENDERING_OFFSETS)
 }
@@ -3941,7 +4041,7 @@ fn select_rendering(
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
     let allowed = if graph.architecture == "x86_64" {
-        let x64 = EXPRESSION_OFFSETS
+        let mut x64 = EXPRESSION_OFFSETS
             | X64_TYPE_OFFSETS
             | X64_REACH_OFFSETS
             | TAIL_JUMP_OFFSETS
@@ -3949,10 +4049,12 @@ fn select_rendering(
             | X64_LOCAL_TYPE_OFFSETS
             | NAMED_OBJECTS_PROFILE_OFFSET;
         if graph.format == "elf" {
-            x64 | UNWIND_OWNERS_PROFILE_OFFSET
-        } else {
-            x64
+            x64 |= UNWIND_OWNERS_PROFILE_OFFSET;
         }
+        if graph.format == "macho" {
+            x64 |= OBJC_STUB_ARGUMENTS_PROFILE_OFFSET;
+        }
+        x64
     } else if is_arm32_graph(graph) && matches!(graph.format.as_str(), "elf" | "raw_firmware") {
         EXPRESSION_OFFSETS
             | ARM_OPERAND_OFFSETS
@@ -3961,7 +4063,17 @@ fn select_rendering(
             | ARGUMENT_SLOTS_PROFILE_OFFSET
             | POINTER_SLOT_OFFSETS
     } else if is_arm_architecture(&graph.architecture) {
-        EXPRESSION_OFFSETS | ARM_OPERAND_OFFSETS | TAIL_JUMP_OFFSETS | POINTER_SLOT_OFFSETS
+        let arm_macho =
+            if crate::aarch64::is_aarch64(&graph.architecture) && graph.format == "macho" {
+                OBJC_STUB_ARGUMENTS_PROFILE_OFFSET
+            } else {
+                0
+            };
+        EXPRESSION_OFFSETS
+            | ARM_OPERAND_OFFSETS
+            | TAIL_JUMP_OFFSETS
+            | POINTER_SLOT_OFFSETS
+            | arm_macho
     } else if graph.architecture == "i386" {
         let pe = if graph.format == "pe" {
             SLOT_TYPE_OFFSETS
@@ -3972,7 +4084,15 @@ fn select_rendering(
     } else {
         EXPRESSION_OFFSETS | TAIL_JUMP_OFFSETS
     };
-    with_offsets(base, requested & allowed, 0)
+    with_offsets(
+        base,
+        requested
+            & (allowed
+                | TABLE_LITERALS_PROFILE_OFFSET
+                | FRAME_ARRAYS_PROFILE_OFFSET
+                | NATIVE_CLEANUPS_PROFILE_OFFSET),
+        0,
+    )
 }
 
 pub(crate) fn before_x64_call_evidence() -> &'static SemanticProfile {
@@ -6007,7 +6127,7 @@ mod tests {
         );
         assert_eq!(
             wide >> 64,
-            481053114367 | (7 << 26) | (7 << 46) | (3 << 50) | (31 << 56) | (7 << 61)
+            481053114367 | (7 << 26) | (7 << 46) | (63 << 50) | (31 << 56) | (7 << 61)
         );
         assert_eq!(id_json(wide), format!("\"{wide}\""));
         assert_eq!(id_json(ProfileId::MAX), format!("\"{}\"", ProfileId::MAX));
@@ -6106,15 +6226,19 @@ mod tests {
         // The TCHANGE layer above it selects neither graph.
         assert_eq!(
             for_graph(current(), &exit),
-            with_slot_layers(with_tail_jumps(with_arm_operands(with_expressions(
-                selected
-            ))))
+            with_native_cleanups(with_frame_arrays(with_table_literals(
+                with_objc_stub_arguments(with_slot_layers(with_tail_jumps(with_arm_operands(
+                    with_expressions(selected)
+                ))))
+            )))
         );
         assert_eq!(
             for_graph(current(), &unmarked),
-            with_slot_layers(with_tail_jumps(with_arm_operands(with_expressions(
-                for_graph(before, &unmarked)
-            ))))
+            with_native_cleanups(with_frame_arrays(with_table_literals(
+                with_objc_stub_arguments(with_slot_layers(with_tail_jumps(with_arm_operands(
+                    with_expressions(for_graph(before, &unmarked))
+                ))))
+            )))
         );
     }
 
@@ -6762,7 +6886,11 @@ mod tests {
         assert_eq!(before_objc_messages().id, 0x1f_b055);
         assert_eq!(
             current().id,
-            NAMED_OBJECTS_PROFILE_OFFSET
+            NATIVE_CLEANUPS_PROFILE_OFFSET
+                + FRAME_ARRAYS_PROFILE_OFFSET
+                + TABLE_LITERALS_PROFILE_OFFSET
+                + OBJC_STUB_ARGUMENTS_PROFILE_OFFSET
+                + NAMED_OBJECTS_PROFILE_OFFSET
                 + ARGUMENT_SLOTS_PROFILE_OFFSET
                 + CALL_WIDTHS_PROFILE_OFFSET
                 + POINTER_USES_PROFILE_OFFSET
@@ -7417,8 +7545,25 @@ mod tests {
                     (previous, previous)
                 };
                 assert_eq!(for_graph(before_slot_types(), &graph), runs);
-                assert_eq!(latest, with_byte_access(with_slot_types(stacked)));
+                let expected =
+                    if crate::aarch64::is_aarch64(architecture) && graph.format == "macho" {
+                        with_objc_stub_arguments(with_byte_access(with_slot_types(stacked)))
+                    } else {
+                        with_byte_access(with_slot_types(stacked))
+                    };
+                assert_eq!(
+                    latest,
+                    with_native_cleanups(with_frame_arrays(with_table_literals(expected)))
+                );
             }
+            assert!(latest.has_table_literals());
+            assert!(latest.has_frame_arrays());
+            assert!(latest.has_native_cleanups());
+            assert_eq!(
+                latest.has_objc_stub_arguments(),
+                graph.format == "macho"
+                    && (architecture == "x86_64" || crate::aarch64::is_aarch64(architecture))
+            );
             assert_eq!(latest.has_byte_runs(), byte_runs);
             let argument_slots =
                 byte_runs || (architecture == "i386" && graph.format.as_str() == "pe");
@@ -7595,6 +7740,10 @@ mod tests {
             BYTE_ACCESS_PROFILE_OFFSET,
             ARGUMENT_SLOTS_PROFILE_OFFSET,
             NAMED_OBJECTS_PROFILE_OFFSET,
+            OBJC_STUB_ARGUMENTS_PROFILE_OFFSET,
+            TABLE_LITERALS_PROFILE_OFFSET,
+            FRAME_ARRAYS_PROFILE_OFFSET,
+            NATIVE_CLEANUPS_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -7824,6 +7973,14 @@ mod tests {
                 combinations.extend([layers, layers | low, layers | newest, layers | special]);
             }
         }
+        combinations.push(OBJC_STUB_ARGUMENTS_PROFILE_OFFSET);
+        combinations.push(LAZY_OFFSETS & !OBJC_STUB_ARGUMENTS_PROFILE_OFFSET);
+        combinations.push(TABLE_LITERALS_PROFILE_OFFSET);
+        combinations.push(LAZY_OFFSETS & !TABLE_LITERALS_PROFILE_OFFSET);
+        combinations.push(FRAME_ARRAYS_PROFILE_OFFSET);
+        combinations.push(LAZY_OFFSETS & !FRAME_ARRAYS_PROFILE_OFFSET);
+        combinations.push(NATIVE_CLEANUPS_PROFILE_OFFSET);
+        combinations.push(LAZY_OFFSETS & !NATIVE_CLEANUPS_PROFILE_OFFSET);
         combinations.push(LAZY_OFFSETS);
         combinations.retain(|&lazy| lazy != 0);
         combinations.sort_unstable();
@@ -8205,6 +8362,22 @@ mod tests {
                 assert_eq!(
                     twin.has_named_objects(),
                     lazy & NAMED_OBJECTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_objc_stub_arguments(),
+                    lazy & OBJC_STUB_ARGUMENTS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_table_literals(),
+                    lazy & TABLE_LITERALS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_frame_arrays(),
+                    lazy & FRAME_ARRAYS_PROFILE_OFFSET != 0
+                );
+                assert_eq!(
+                    twin.has_native_cleanups(),
+                    lazy & NATIVE_CLEANUPS_PROFILE_OFFSET != 0
                 );
                 assert_eq!(twin.has_linux_exit(), lazy & LINUX_EXIT_PROFILE_OFFSET != 0);
                 assert_eq!(with_offsets(twin, 0, lazy), row);
@@ -8871,7 +9044,19 @@ mod tests {
         let stack_slots = before_named_objects();
         assert_eq!(stack_slots.id, called.id | ARGUMENT_SLOTS_PROFILE_OFFSET);
         assert_eq!(profile(stack_slots.id), Some(stack_slots));
-        assert_eq!(current().id, stack_slots.id | NAMED_OBJECTS_PROFILE_OFFSET);
+        let named = before_objc_stub_arguments();
+        assert_eq!(named.id, stack_slots.id | NAMED_OBJECTS_PROFILE_OFFSET);
+        assert_eq!(profile(named.id), Some(named));
+        let table = before_table_literals();
+        assert_eq!(table.id, named.id | OBJC_STUB_ARGUMENTS_PROFILE_OFFSET);
+        assert_eq!(profile(table.id), Some(table));
+        let frame_arrays = before_frame_arrays();
+        assert_eq!(frame_arrays.id, table.id | TABLE_LITERALS_PROFILE_OFFSET);
+        assert_eq!(profile(frame_arrays.id), Some(frame_arrays));
+        let cleanups = before_native_cleanups();
+        assert_eq!(cleanups.id, frame_arrays.id | FRAME_ARRAYS_PROFILE_OFFSET);
+        assert_eq!(profile(cleanups.id), Some(cleanups));
+        assert_eq!(current().id, cleanups.id | NATIVE_CLEANUPS_PROFILE_OFFSET);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             current().passes,
@@ -8890,6 +9075,10 @@ mod tests {
                 .union(PassSet::BYTE_ACCESS)
                 .union(PassSet::ARGUMENT_SLOTS)
                 .union(PassSet::NAMED_OBJECTS)
+                .union(PassSet::OBJC_STUB_ARGUMENTS)
+                .union(PassSet::TABLE_LITERALS)
+                .union(PassSet::FRAME_ARRAYS)
+                .union(PassSet::NATIVE_CLEANUPS)
         );
         assert_eq!(
             shared.passes,
@@ -9028,10 +9217,30 @@ mod tests {
         );
         assert_eq!(stack_slots, with_argument_slots(called));
         assert_eq!(
-            current().passes,
+            named.passes,
             stack_slots.passes.union(PassSet::NAMED_OBJECTS)
         );
-        assert_eq!(current(), with_named_objects(stack_slots));
+        assert_eq!(named, with_named_objects(stack_slots));
+        assert_eq!(
+            table.passes,
+            named.passes.union(PassSet::OBJC_STUB_ARGUMENTS)
+        );
+        assert_eq!(table, with_objc_stub_arguments(named));
+        assert_eq!(
+            frame_arrays.passes,
+            table.passes.union(PassSet::TABLE_LITERALS)
+        );
+        assert_eq!(frame_arrays, with_table_literals(table));
+        assert_eq!(
+            cleanups.passes,
+            frame_arrays.passes.union(PassSet::FRAME_ARRAYS)
+        );
+        assert_eq!(cleanups, with_frame_arrays(frame_arrays));
+        assert_eq!(
+            current().passes,
+            cleanups.passes.union(PassSet::NATIVE_CLEANUPS)
+        );
+        assert_eq!(current(), with_native_cleanups(cleanups));
         let narrow = before_call_widths();
         assert_eq!(current().id, narrow.id | CALL_WIDTHS_PROFILE_OFFSET);
         assert_eq!(current().passes, narrow.passes.union(PassSet::CALL_WIDTHS));
@@ -9395,7 +9604,9 @@ mod tests {
         );
         assert_eq!(
             for_graph(current(), &graph),
-            with_slot_layers(for_graph(before_byte_runs(), &graph))
+            with_native_cleanups(with_frame_arrays(with_table_literals(with_slot_layers(
+                for_graph(before_byte_runs(), &graph)
+            ))))
         );
         graph.arm_mode = Some(crate::arm32::ArmMode::Arm);
         assert_eq!(for_graph(row, &graph), native());

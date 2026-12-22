@@ -1641,3 +1641,99 @@ fn a_join_that_both_arms_copied_is_not_laid_out_again_after_them() {
         "{text}"
     );
 }
+
+#[test]
+fn aapcs64_d8_prologue_save_is_hidden_only_when_cleanups_enabled_and_restored() {
+    use crate::ir::Effect;
+    let d8_extract = || Value::Read {
+        location: Box::new(location("v8", 0, 64)),
+    };
+    let ret = || Effect::Return { stack_pop_bytes: 0 };
+    // Restored save at sp - 0x10 before normal return (even when simplify drops dead restore).
+    let restored_ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            store(based("sp", -0x10), d8_extract()),
+            store(absolute(0x2000), constant(42)),
+            Effect::Write {
+                destination: location("v8", 0, 64),
+                value: load(based("sp", -0x10)),
+                zero_extend_upper: false,
+            },
+            ret(),
+        ],
+    )]);
+    let legacy = run(&restored_ir, Some(side("elf", "aarch64")));
+    let legacy_text = text(&legacy);
+    assert!(legacy_text.contains("v8"), "{legacy_text}");
+
+    let cleaned = run_profile(
+        &restored_ir,
+        Some(side("elf", "aarch64")),
+        profile::with_native_cleanups(profile::native()),
+    );
+    let cleaned_text = text(&cleaned);
+    assert!(cleaned_text.contains("saves of d8"), "{cleaned_text}");
+    assert!(
+        cleaned_text
+            .lines()
+            .filter(|l| !l.starts_with("//"))
+            .all(|l| !l.contains("local_10") && !l.contains("v8")),
+        "{cleaned_text}"
+    );
+
+    // Unrestored save at sp - 0x10 must stay visible.
+    let unrestored_ir = function(vec![block(
+        0,
+        &[],
+        vec![
+            store(based("sp", -0x10), d8_extract()),
+            store(absolute(0x2000), constant(42)),
+            ret(),
+        ],
+    )]);
+    let unrestored = run_profile(
+        &unrestored_ir,
+        Some(side("elf", "aarch64")),
+        profile::with_native_cleanups(profile::native()),
+    );
+    let unrestored_text = text(&unrestored);
+    assert!(!unrestored_text.contains("saves of d8"), "{unrestored_text}");
+    assert!(unrestored_text.contains("v8"), "{unrestored_text}");
+
+    // Real AArch64 IR restores `ldr d8, ...` via zero-extending `Value::Extend` into 128-bit `v8`.
+    let zero_extended_restore = function(vec![block(
+        0,
+        &[],
+        vec![
+            store(based("sp", -0x10), d8_extract()),
+            store(absolute(0x2000), constant(42)),
+            Effect::Write {
+                destination: location("v8", 0, 128),
+                value: Value::Extend {
+                    value: Box::new(load(based("sp", -0x10))),
+                    bits: 128,
+                    signed: false,
+                },
+                zero_extend_upper: false,
+            },
+            ret(),
+        ],
+    )]);
+    let ext_legacy = text(&run(&zero_extended_restore, Some(side("elf", "aarch64"))));
+    assert!(ext_legacy.contains("v8"), "{ext_legacy}");
+    let ext_cleaned = text(&run_profile(
+        &zero_extended_restore,
+        Some(side("elf", "aarch64")),
+        profile::with_native_cleanups(profile::native()),
+    ));
+    assert!(ext_cleaned.contains("saves of d8"), "{ext_cleaned}");
+    assert!(
+        ext_cleaned
+            .lines()
+            .filter(|l| !l.starts_with("//"))
+            .all(|l| !l.contains("local_10") && !l.contains("v8")),
+        "{ext_cleaned}"
+    );
+}

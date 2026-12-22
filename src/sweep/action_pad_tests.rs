@@ -499,8 +499,10 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
             default.sweep_id,
             profile_id_for(
                 limits,
-                &with_slot_types(with_tail_jumps(with_arm_operands(with_expressions(
-                    newest_key(profile(MACHO_BRANCH_PROOFS_SWEEP_PROFILE))
+                &with_native_cleanups(with_frame_arrays(with_table_literals(with_slot_types(
+                    with_tail_jumps(with_arm_operands(with_expressions(newest_key(profile(
+                        MACHO_BRANCH_PROOFS_SWEEP_PROFILE
+                    )))))
                 ))))
             )?
         );

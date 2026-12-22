@@ -4743,6 +4743,16 @@ mod callee_log {
             proven
         }
 
+        /// Read-only token/metadata delegates under `PassSet::NATIVE_CLEANUPS`
+        /// (matches `constant_literals` / `address_name` above: no `CalleeLog` change).
+        fn arm32_plt_name(&self, address: u64) -> Option<String> {
+            self.inner.arm32_plt_name(address)
+        }
+
+        fn plain_darwin_stack_check_slot(&self, slot: u64) -> bool {
+            self.inner.plain_darwin_stack_check_slot(slot)
+        }
+
         fn name(&self, address: u64) -> Option<String> {
             let answer = self.inner.name(address);
             if let Some(name) = &answer {
@@ -8455,9 +8465,12 @@ mod tests {
                 | (7 << 100)
                 | (1 << 110)
                 | (1 << 115)
+                | (1 << 117)
+                | (1 << 118)
                 | (3 << 120)
                 | profile::X64_LOCAL_TYPE_OFFSETS
                 | profile::CALL_POINTERS_PROFILE_OFFSET
+                | profile::NATIVE_CLEANUPS_PROFILE_OFFSET
         );
         assert_eq!(
             after.profile.id ^ pointers.profile.id,
@@ -8465,9 +8478,12 @@ mod tests {
                 | (7 << 100)
                 | (1 << 110)
                 | (1 << 115)
+                | (1 << 117)
+                | (1 << 118)
                 | (3 << 120)
                 | profile::X64_LOCAL_TYPE_OFFSETS
                 | profile::CALL_POINTERS_PROFILE_OFFSET
+                | profile::NATIVE_CLEANUPS_PROFILE_OFFSET
         );
         let reach = pipeline::run(
             &graph,
@@ -8494,7 +8510,11 @@ mod tests {
         );
         assert_eq!(
             after.profile.id ^ arguments.profile.id,
-            (1 << 115) | profile::CALL_POINTERS_PROFILE_OFFSET
+            (1 << 115)
+                | (1 << 117)
+                | (1 << 118)
+                | profile::CALL_POINTERS_PROFILE_OFFSET
+                | profile::NATIVE_CLEANUPS_PROFILE_OFFSET
         );
         let saved_tails = save_output_for_sweep(&root.0, BINARY_ID, &graph_id, &tails, Some(&log))?;
         let saved_owners =
@@ -8591,7 +8611,11 @@ mod tests {
         );
         assert_eq!(
             now.id ^ previous.id,
-            (3 << 114) | profile::CALL_POINTERS_PROFILE_OFFSET
+            (7 << 114)
+                | (1 << 117)
+                | (1 << 118)
+                | profile::CALL_POINTERS_PROFILE_OFFSET
+                | profile::NATIVE_CLEANUPS_PROFILE_OFFSET
         );
         assert_eq!(
             source_digest_for_profile(owners.id),
@@ -8643,7 +8667,11 @@ mod tests {
         );
         assert_eq!(
             arguments.profile.id ^ current.profile.id,
-            (1 << 115) | profile::CALL_POINTERS_PROFILE_OFFSET
+            (1 << 115)
+                | (1 << 117)
+                | (1 << 118)
+                | profile::CALL_POINTERS_PROFILE_OFFSET
+                | profile::NATIVE_CLEANUPS_PROFILE_OFFSET
         );
         assert_eq!(
             with_owners.decompilation.text(),
@@ -9070,11 +9098,15 @@ mod tests {
                 | 1 << 112
                 | 1 << 114
                 | 1 << 115
+                | 1 << 116
+                | 1 << 117
+                | 1 << 118
                 | 1 << 120
                 | 1 << 121
                 | 1 << 122
                 | profile::CALL_POINTERS_PROFILE_OFFSET
                 | profile::X64_LOCAL_TYPE_OFFSETS
+                | profile::NATIVE_CLEANUPS_PROFILE_OFFSET
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());
         assert!(
@@ -9148,9 +9180,13 @@ mod tests {
             &pipeline::Context::for_profile(profile::before_code_addresses()),
         );
         assert_eq!(
-            profile::with_slot_layers(profile::with_tail_jumps(profile::with_arm_operands(
-                profile::with_expressions(old.profile)
-            ))),
+            profile::with_native_cleanups(profile::with_frame_arrays(
+                profile::with_table_literals(profile::with_objc_stub_arguments(
+                    profile::with_slot_layers(profile::with_tail_jumps(
+                        profile::with_arm_operands(profile::with_expressions(old.profile))
+                    ))
+                ))
+            )),
             pipeline::run(&graph, &pipeline::Context::current()).profile
         );
         assert_eq!(

@@ -2201,6 +2201,10 @@ enum Command {
     /// functions, and what differs inside a matched pair. One call from two
     /// paths or binary IDs; repeat the same call while it answers preparing.
     Diff(DiffArgs),
+    /// Single-invocation batch binary diff export: runs structural matching
+    /// without paging/row caps and decompiles top-ranked or requested pairs
+    /// in-process with unified C diffs.
+    BindiffBatch(BindiffBatchArgs),
     /// Run a function in zword's emulator (its lifted IR, never the host
     /// processor) with arguments; report why it stopped, the return value,
     /// the calls made and the memory written. One call from a path.
@@ -4939,6 +4943,7 @@ fn run(command: Command) -> Result<()> {
             target.run(|session| zword::types::cli::remove(session, &args))?
         }
         Command::Diff(args) => args.run()?,
+        Command::BindiffBatch(args) => args.run()?,
         Command::Emulate {
             target,
             detail,
@@ -5105,6 +5110,25 @@ struct DiffArgs {
     max_input_bytes: u64,
 }
 
+fn make_diff_opener(
+    store: &Path,
+    target: &onecall::Target,
+) -> impl Fn() -> Result<(PathBuf, lookup::OpenedImage)> {
+    let snapshot = target.snapshot.clone();
+    let binary_id = target.binary_id.clone();
+    let store = store.to_path_buf();
+    move || {
+        let snapshot = match &snapshot {
+            Some(snapshot) => snapshot.clone(),
+            None => store::open_snapshot(&store, &binary_id)?,
+        };
+        let image = lookup::open_image(&snapshot, |path| {
+            native_view::ImageSource::resolve_in_store(&store, path)
+        })?;
+        Ok((snapshot, image))
+    }
+}
+
 impl DiffArgs {
     fn run(self) -> Result<()> {
         let address = |text: &Option<String>| -> Result<Option<u64>> {
@@ -5133,22 +5157,8 @@ impl DiffArgs {
         };
         let old = onecall::resolve_cli_target(&self.store, &self.old, self.max_input_bytes)?;
         let new = onecall::resolve_cli_target(&self.store, &self.new, self.max_input_bytes)?;
-        let opener = |target: &onecall::Target| {
-            let snapshot = target.snapshot.clone();
-            let binary_id = target.binary_id.clone();
-            let store = self.store.clone();
-            move || {
-                let snapshot = match &snapshot {
-                    Some(snapshot) => snapshot.clone(),
-                    None => store::open_snapshot(&store, &binary_id)?,
-                };
-                let image = lookup::open_image(&snapshot, |path| {
-                    native_view::ImageSource::resolve_in_store(&store, path)
-                })?;
-                Ok((snapshot, image))
-            }
-        };
-        let (open_old, open_new) = (opener(&old), opener(&new));
+        let open_old = make_diff_opener(&self.store, &old);
+        let open_new = make_diff_opener(&self.store, &new);
         let budget = onecall::Budget::new(self.budget_ms);
         let retry = serde_json::json!({
             "command": std::env::args().collect::<Vec<_>>(),
@@ -5165,6 +5175,133 @@ impl DiffArgs {
             result["input"] = serde_json::json!({ "old": old, "new": new });
         }
         println!("{result}");
+        Ok(())
+    }
+}
+
+/// Arguments of `zword bindiff-batch`.
+#[derive(Args)]
+struct BindiffBatchArgs {
+    /// The old build: a path or 64-digit binary ID.
+    #[arg(long)]
+    old: String,
+    /// The new build: a path or 64-digit binary ID.
+    #[arg(long)]
+    new: String,
+    /// Write full JSON output to this path (or stdout when omitted or `-`).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Maximum number of top-ranked changed functions to auto-decompile (0 = structural only).
+    #[arg(long, default_value_t = 32)]
+    max_decomp: usize,
+    /// Comma-separated or repeatable hex addresses (0x...) to force-decompile on both sides.
+    #[arg(long, value_delimiter = ',')]
+    decomp_addrs: Vec<String>,
+    /// Match without symbol or export names, as for stripped builds.
+    #[arg(long)]
+    no_names: bool,
+    /// Optional zword store directory; uses an isolated auto-cleaned temp dir when omitted.
+    #[arg(long)]
+    store: Option<PathBuf>,
+    #[arg(long, default_value_t = store::default_max_input_bytes())]
+    max_input_bytes: u64,
+    #[arg(long, default_value_t = onecall::MAX_DECOMPILE_BYTES)]
+    max_decomp_bytes: usize,
+}
+
+struct TempStoreGuard {
+    path: PathBuf,
+    cleanup: bool,
+}
+
+impl Drop for TempStoreGuard {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+impl BindiffBatchArgs {
+    fn run(self) -> Result<()> {
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let guard = match self.store {
+            Some(path) => {
+                std::fs::create_dir_all(&path)?;
+                TempStoreGuard {
+                    path,
+                    cleanup: false,
+                }
+            }
+            None => {
+                let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "zword-batch-{}-{}",
+                    std::process::id(),
+                    seq
+                ));
+                std::fs::create_dir_all(&path)?;
+                TempStoreGuard {
+                    path,
+                    cleanup: true,
+                }
+            }
+        };
+        let store = &guard.path;
+        let decomp_addrs: Vec<u64> = self
+            .decomp_addrs
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| parse_address(s.trim()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("invalid --decomp-addrs entry: {e}"))?;
+
+        let old = onecall::resolve_cli_target(store, &self.old, self.max_input_bytes)?;
+        let new = onecall::resolve_cli_target(store, &self.new, self.max_input_bytes)?;
+        let open_old = make_diff_opener(store, &old);
+        let open_new = make_diff_opener(store, &new);
+        let mut old_session = onecall::Session::new(store, &old.binary_id, &open_old);
+        old_session.budget = onecall::Budget::unbounded();
+        let mut new_session = onecall::Session::new(store, &new.binary_id, &open_new);
+        new_session.budget = onecall::Budget::unbounded();
+
+        let opts = zword::bindiff::BatchOptions {
+            use_names: !self.no_names,
+            max_decomp: self.max_decomp,
+            decomp_addrs,
+            max_decomp_bytes: self.max_decomp_bytes,
+        };
+        let result = zword::bindiff::batch_diff(
+            &old_session,
+            &new_session,
+            Some(&self.old),
+            Some(&self.new),
+            &opts,
+        )?;
+        let serialized = serde_json::to_string(&result)?;
+        match self.out.as_deref() {
+            Some(path) if path != Path::new("-") => {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(path, serialized)?;
+                let receipt = serde_json::json!({
+                    "status": result["status"],
+                    "out": path,
+                    "relink_only": result["relink_only"],
+                    "changed_count": result["summary"]["changed_count"],
+                    "added_count": result["summary"]["added_count"],
+                    "removed_count": result["summary"]["removed_count"],
+                    "elapsed_ms": result["summary"]["elapsed_ms"],
+                });
+                println!("{receipt}");
+            }
+            _ => {
+                println!("{serialized}");
+            }
+        }
         Ok(())
     }
 }

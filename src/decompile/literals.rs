@@ -25,7 +25,7 @@
 //! The work is bounded per function: at most [`MAX_CONSTANTS`] constants
 //! are looked up and at most [`MAX_BYTES`] section bytes read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::by_value::ByValue;
 use super::calls::CalleeSource;
@@ -33,8 +33,12 @@ use super::hir::{Class, Function, Op, Pred, Target, Terminator, ValueId};
 use super::id_hash::{IdMap, IdSet};
 use crate::ir::BinaryOp;
 
-/// Distinct constants looked up per function.
+/// Distinct constants looked up per function before `PassSet::TABLE_LITERALS`.
 pub const MAX_CONSTANTS: usize = 128;
+/// Distinct constant addresses looked up per function under `PassSet::TABLE_LITERALS`.
+pub const MAX_TABLE_CONSTANTS: usize = 4096;
+/// Unique string-section probes per function under `PassSet::TABLE_LITERALS`.
+const MAX_STRING_PROBES: usize = 1024;
 /// Section bytes read per function.
 pub const MAX_BYTES: usize = 128 * 1024;
 /// Bytes searched for the end of one string.
@@ -101,6 +105,17 @@ pub trait LiteralSource {
     fn import_pointer(&self, _slot: u64) -> Option<&ImportPointer> {
         None
     }
+    /// Defined ELF `STT_OBJECT` globals accessed via `R_*_GLOB_DAT` GOT slots
+    /// (`PassSet::NATIVE_CLEANUPS`).
+    fn elf_data_pointer(&self, _slot: u64) -> Option<&ImportPointer> {
+        None
+    }
+    /// Target `__cfstring` address and 8-bit characters for an 8-byte
+    /// read-only `__DATA_CONST,__const` slot bound by an unauthenticated
+    /// rebase fixup (`PassSet::OBJC_STUB_ARGUMENTS`).
+    fn const_cf_string_slot(&self, _slot: u64) -> Option<(u64, &[u8])> {
+        None
+    }
     /// The `bits` (8, 16, 32 or 64) the image holds at `address`, little
     /// endian, when no run can find anything else there: the bytes are
     /// file bytes of a segment that is mapped without write access and no
@@ -109,6 +124,12 @@ pub trait LiteralSource {
     /// as what it points at, which a number read from memory does not
     /// say. Read by the use-types layer only (`super::sccp`).
     fn read_only_value(&self, _address: u64, _bits: u16) -> Option<u128> {
+        None
+    }
+    /// Mach-O `__objc_ivar` (`OBJC_IVAR___Class_ivar`) or `__objc_classrefs`
+    /// (`OBJC_CLASS___Class`) slot names (`PassSet::NATIVE_CLEANUPS`), consulted
+    /// only when no symbol table entry names `address`.
+    fn objc_data_name(&self, _address: u64) -> Option<String> {
         None
     }
 }
@@ -281,6 +302,7 @@ impl Constants {
         source: &dyn LiteralSource,
         users: &ByValue<User>,
         reserved: &Reserved<'_>,
+        include_elf_data_pointers: bool,
     ) {
         let mut loads: Vec<(ValueId, u64, &ImportPointer)> = Vec::new();
         for block in &function.blocks {
@@ -293,13 +315,24 @@ impl Constants {
                 let Op::Const(constant) = address.op else {
                     continue;
                 };
-                if value.bits != 64 || value.class != Class::Int || address.bits != 64 {
+                if !(value.bits == 64 && address.bits == 64
+                    || (include_elf_data_pointers && value.bits == 32 && address.bits == 32))
+                {
                     continue;
                 }
                 let Ok(slot) = u64::try_from(constant.get()) else {
                     continue;
                 };
-                let Some(import) = source.import_pointer(slot) else {
+                let import = if value.bits == 64 && address.bits == 64 {
+                    source.import_pointer(slot).or_else(|| {
+                        include_elf_data_pointers
+                            .then(|| source.elf_data_pointer(slot))
+                            .flatten()
+                    })
+                } else {
+                    source.elf_data_pointer(slot)
+                };
+                let Some(import) = import else {
                     continue;
                 };
                 if import.raw == DARWIN_STACK_GUARD {
@@ -338,6 +371,85 @@ impl Constants {
                     // The import's own address is known only once the image
                     // is loaded; the entry that holds it is observed.
                     comment: format!(" /* {slot:#x}, import pointer */"),
+                },
+            );
+        }
+    }
+
+    /// `PassSet::OBJC_STUB_ARGUMENTS`: finds 64-bit loads of read-only
+    /// `__DATA_CONST,__const` slots whose unauthenticated rebase targets a
+    /// verified `__cfstring` and prints them as `CFSTR("...")`.
+    fn name_const_cf_string_slots(
+        &mut self,
+        function: &Function,
+        source: &dyn LiteralSource,
+        users: &ByValue<User>,
+    ) {
+        let mut loads: Vec<(ValueId, u64, &[u8])> = Vec::new();
+        for block in &function.blocks {
+            for &id in &block.body {
+                if self.slot_values.contains_key(&id) {
+                    continue;
+                }
+                let value = function.value(id);
+                let Op::Load { addr, .. } = value.op else {
+                    continue;
+                };
+                let address = function.value(addr);
+                let Op::Const(constant) = address.op else {
+                    continue;
+                };
+                if value.bits != 64 || value.class != Class::Int || address.bits != 64 {
+                    continue;
+                }
+                let Ok(slot) = u64::try_from(constant.get()) else {
+                    continue;
+                };
+                let Some((target, characters)) = source.const_cf_string_slot(slot) else {
+                    continue;
+                };
+                loads.push((id, target, characters));
+            }
+        }
+        for (id, target, characters) in loads {
+            let uses = classify(function, users, id);
+            if uses.other
+                || uses.address
+                || uses.offset
+                || !(uses.argument || uses.value || uses.compare)
+            {
+                continue;
+            }
+            let mut bytes = characters.to_vec();
+            bytes.push(0);
+            let Some(literal) = string_literal(
+                &StringWindow {
+                    bytes,
+                    previous: Some(0),
+                    pure: true,
+                    wide: false,
+                },
+                target,
+            ) else {
+                continue;
+            };
+            if literal.truncated.is_some() {
+                continue;
+            }
+            let as_value = uses.value || uses.compare;
+            let text = if as_value {
+                format!("(uint64_t)CFSTR({})", literal.text)
+            } else {
+                format!("CFSTR({})", literal.text)
+            };
+            self.stats.strings += 1;
+            self.slot_values.insert(
+                id,
+                Shown {
+                    text,
+                    shape: Shape::String,
+                    address: target,
+                    comment: format!(" /* {target:#x} */"),
                 },
             );
         }
@@ -431,6 +543,26 @@ pub fn resolve_with(
     resolve_hooked(function, callees, function_starts, None)
 }
 
+/// As `resolve_with`, selecting whether `PassSet::TABLE_LITERALS` is active.
+pub(crate) fn resolve_with_table(
+    function: &Function,
+    callees: &dyn CalleeSource,
+    function_starts: bool,
+    table_literals: bool,
+) -> Constants {
+    resolve_layered(
+        function,
+        callees,
+        function_starts,
+        None,
+        false,
+        false,
+        false,
+        table_literals,
+        false,
+    )
+}
+
 /// As `resolve_with`; a constant of an address no data object starts at
 /// or contains, and that no function start names, is then offered to
 /// `hook`.
@@ -440,11 +572,29 @@ pub(crate) fn resolve_hooked(
     function_starts: bool,
     hook: Option<Hook<'_>>,
 ) -> Constants {
-    resolve_layered(function, callees, function_starts, hook, false, false)
+    resolve_layered(
+        function,
+        callees,
+        function_starts,
+        hook,
+        false,
+        false,
+        false,
+        false,
+        false,
+    )
 }
 
 /// As `resolve_hooked`; with `import_slots` (the use-types layer) the loads
-/// of import pointer slots are named too (`Constants::slot_value`).
+/// of import pointer slots are named too (`Constants::slot_value`), with
+/// `const_cf_string_slots` (`OBJC_STUB_ARGUMENTS`) loads of read-only
+/// `__DATA_CONST,__const` CFString pointers are named as `CFSTR(...)`,
+/// with `table_literals` (`TABLE_LITERALS`) lookups are cached by
+/// unique address and raw byte scans are decoupled from table lookups,
+/// and with `native_cleanups` (`NATIVE_CLEANUPS`) defined ELF
+/// `R_*_GLOB_DAT` global pointer slots and Mach-O ObjC ivar/classref names
+/// are resolved.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_layered(
     function: &Function,
     callees: &dyn CalleeSource,
@@ -452,6 +602,9 @@ pub(crate) fn resolve_layered(
     hook: Option<Hook<'_>>,
     import_slots: bool,
     code_addresses: bool,
+    const_cf_string_slots: bool,
+    table_literals: bool,
+    native_cleanups: bool,
 ) -> Constants {
     let mut out = Constants::default();
     let Some(source) = callees.constant_literals() else {
@@ -478,6 +631,12 @@ pub(crate) fn resolve_layered(
     }
     let users = users(function);
     let reserved = Reserved::new(function);
+    let mut unique_addresses: HashSet<u64> = HashSet::new();
+    let mut string_cache: HashMap<u64, Option<Literal>> = HashMap::new();
+    let mut data_cache: HashMap<u64, Option<(u64, String)>> = HashMap::new();
+    let mut func_cache: HashMap<u64, Option<(String, bool, FunctionValue)>> = HashMap::new();
+    let mut string_probes: usize = 0;
+    let mut string_limited = false;
     for id in candidates {
         let Some(address) = candidate(function, id) else {
             continue;
@@ -486,37 +645,75 @@ pub(crate) fn resolve_layered(
         if uses.other {
             continue;
         }
-        if out.stats.examined as usize >= MAX_CONSTANTS
-            || out.stats.bytes_read as usize >= MAX_BYTES
-        {
-            out.stats.limited = true;
-            break;
+        if table_literals {
+            if !unique_addresses.contains(&address) {
+                if unique_addresses.len() >= MAX_TABLE_CONSTANTS {
+                    out.stats.limited = true;
+                    break;
+                }
+                unique_addresses.insert(address);
+                out.stats.examined += 1;
+            }
+        } else {
+            if out.stats.examined as usize >= MAX_CONSTANTS
+                || out.stats.bytes_read as usize >= MAX_BYTES
+            {
+                out.stats.limited = true;
+                break;
+            }
+            out.stats.examined += 1;
         }
-        out.stats.examined += 1;
         let bits = function.value(id).bits;
         let string = (!uses.address && !uses.offset && !uses.compare)
             .then(|| {
-                // A short read first: most strings end within it.
-                let mut read = |max: usize| {
-                    let max = max.min(MAX_BYTES - out.stats.bytes_read as usize);
-                    let window = if function_starts {
-                        source.layer_string_window(address, max)?
-                    } else {
-                        source.string_window(address, max)?
+                if table_literals {
+                    if let Some(cached) = string_cache.get(&address) {
+                        return cached.clone();
+                    }
+                    if string_limited {
+                        return None;
+                    }
+                    if string_probes >= MAX_STRING_PROBES
+                        || out.stats.bytes_read as usize >= MAX_BYTES
+                    {
+                        string_limited = true;
+                        out.stats.limited = true;
+                        return None;
+                    }
+                    string_probes += 1;
+                }
+                let literal = (|| {
+                    // A short read first: most strings end within it.
+                    let mut read = |max: usize| {
+                        let max = max.min(MAX_BYTES.saturating_sub(out.stats.bytes_read as usize));
+                        if table_literals && max == 0 {
+                            string_limited = true;
+                            out.stats.limited = true;
+                            return None;
+                        }
+                        let window = if function_starts {
+                            source.layer_string_window(address, max)?
+                        } else {
+                            source.string_window(address, max)?
+                        };
+                        out.stats.bytes_read += window.bytes.len() as u32 + 1;
+                        Some(window)
                     };
-                    out.stats.bytes_read += window.bytes.len() as u32 + 1;
-                    Some(window)
-                };
-                let window = read(FIRST_READ_BYTES)?;
-                let ended = window.bytes.len() < FIRST_READ_BYTES
-                    || (!window.wide && window.bytes.contains(&0));
-                if let Some(literal) = string_literal(&window, address) {
-                    return Some(literal);
+                    let window = read(FIRST_READ_BYTES)?;
+                    let ended = window.bytes.len() < FIRST_READ_BYTES
+                        || (!window.wide && window.bytes.contains(&0));
+                    if let Some(literal) = string_literal(&window, address) {
+                        return Some(literal);
+                    }
+                    if ended {
+                        return None;
+                    }
+                    string_literal(&read(MAX_STRING_BYTES.saturating_add(2))?, address)
+                })();
+                if table_literals && !string_limited {
+                    string_cache.insert(address, literal.clone());
                 }
-                if ended {
-                    return None;
-                }
-                string_literal(&read(MAX_STRING_BYTES.saturating_add(2))?, address)
+                literal
             })
             .flatten();
         if let Some(literal) = string {
@@ -541,19 +738,59 @@ pub(crate) fn resolve_layered(
             );
             continue;
         }
-        let Some((start, name)) = source.data_symbol(address) else {
-            if function_starts
-                && !uses.address
-                && !uses.offset
-                && let Some(shown) = function_name(
-                    callees,
-                    address,
-                    bits,
-                    uses.value,
-                    &reserved,
-                    code_addresses.then_some(source),
-                )
-            {
+        let lookup_data = |address: u64| {
+            source.data_symbol(address).or_else(|| {
+                native_cleanups
+                    .then(|| source.objc_data_name(address))
+                    .flatten()
+                    .map(|name| (address, name))
+            })
+        };
+        let data = if table_literals {
+            data_cache
+                .entry(address)
+                .or_insert_with(|| lookup_data(address))
+                .clone()
+        } else {
+            lookup_data(address)
+        };
+        let Some((start, name)) = data else {
+            let fn_shown = if function_starts && !uses.address && !uses.offset {
+                if table_literals {
+                    let entry = func_cache.entry(address).or_insert_with(|| {
+                        let (name, inferred) = callees.function_start(address)?;
+                        let symbol = if code_addresses {
+                            source.function_value(address)
+                        } else {
+                            FunctionValue::Exact
+                        };
+                        Some((name, inferred, symbol))
+                    });
+                    entry.as_ref().map(|(name, inferred, symbol)| {
+                        format_function_name(
+                            address,
+                            name,
+                            *inferred,
+                            code_addresses.then_some(*symbol),
+                            bits,
+                            uses.value,
+                            &reserved,
+                        )
+                    })
+                } else {
+                    function_name(
+                        callees,
+                        address,
+                        bits,
+                        uses.value,
+                        &reserved,
+                        code_addresses.then_some(source),
+                    )
+                }
+            } else {
+                None
+            };
+            if let Some(shown) = fn_shown {
                 out.stats.names += 1;
                 out.shown.insert(id, shown);
             } else if let Some(hook) = hook
@@ -592,7 +829,16 @@ pub(crate) fn resolve_layered(
         );
     }
     if import_slots {
-        out.name_import_slots(function, source, &users, &reserved);
+        out.name_import_slots(
+            function,
+            source,
+            &users,
+            &reserved,
+            native_cleanups,
+        );
+    }
+    if const_cf_string_slots {
+        out.name_const_cf_string_slots(function, source, &users);
     }
     out
 }
@@ -610,16 +856,31 @@ fn function_name(
     symbols: Option<&dyn LiteralSource>,
 ) -> Option<Shown> {
     let (name, inferred) = callees.function_start(address)?;
+    let symbol = symbols.map(|s| s.function_value(address));
+    Some(format_function_name(
+        address, &name, inferred, symbol, bits, value, reserved,
+    ))
+}
+
+fn format_function_name(
+    address: u64,
+    name: &str,
+    inferred: bool,
+    symbol: Option<FunctionValue>,
+    bits: u16,
+    value: bool,
+    reserved: &Reserved<'_>,
+) -> Shown {
     let generated = format!("sub_{address:x}");
-    let usable = identifier(&name) && !reserved.contains(&name);
-    if let Some(symbol) = symbols.map(|s| s.function_value(address))
+    let usable = identifier(name) && !reserved.contains(name);
+    if let Some(symbol) = symbol
         && !inferred
         && (!usable || symbol != FunctionValue::Exact)
     {
         // Use the display spelling for the annotation only. In particular,
         // a section-defined data symbol must not infer a code pointer.
-        let label = super::callees::c_identifier(&name);
-        return Some(Shown {
+        let label = super::callees::c_identifier(name);
+        return Shown {
             text: format!("(uint{bits}_t){address:#x}"),
             shape: if symbol == FunctionValue::Data {
                 Shape::Name
@@ -628,9 +889,13 @@ fn function_name(
             },
             address,
             comment: format!(" /* {label} */"),
-        });
+        };
     }
-    let name = if usable { name } else { generated.clone() };
+    let name = if usable {
+        name.to_owned()
+    } else {
+        generated.clone()
+    };
     let text = if value {
         format!("(uint{bits}_t){name}")
     } else {
@@ -641,12 +906,12 @@ fn function_name(
         (false, true) => String::new(),
         (false, false) => format!(" /* {address:#x} */"),
     };
-    Some(Shown {
+    Shown {
         text,
         shape: Shape::Name,
         address,
         comment,
-    })
+    }
 }
 
 /// The address a value stands for when it is an integer constant that can

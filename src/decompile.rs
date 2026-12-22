@@ -105,6 +105,8 @@ pub mod narrow_args;
 pub mod objc_messages;
 #[cfg(test)]
 mod objc_messages_tests;
+#[cfg(test)]
+mod objc_stub_arguments_tests;
 pub mod origin;
 pub mod pac;
 pub mod pair_results;

@@ -402,3 +402,239 @@ fn concurrent_first_calls_publish_one_diff() {
     assert_eq!(again["diff_id"], finished[0]["diff_id"]);
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn large_unequal_gap_peels_and_matches_identicals() {
+    let body_a = [
+        0x5280_0008_u32, // mov w8, #0
+        0x1100_0508,     // add w8, w8, #1
+        0x2a08_03e0,     // mov w0, w8
+        0xd65f_03c0,     // ret
+    ];
+    let body_b = [
+        0x5280_0028_u32, // mov w8, #1
+        0x1100_0908,     // add w8, w8, #2
+        0x2a08_03e0,     // mov w0, w8
+        0xd65f_03c0,     // ret
+    ];
+    let anchor_top = [
+        0x5280_1108_u32,
+        0x0b00_0100,
+        0x1100_0c00,
+        0xd65f_03c0,
+    ];
+    let anchor_bot = [
+        0x5280_2208_u32,
+        0x4b00_0100,
+        0x5100_0c00,
+        0xd65f_03c0,
+    ];
+    let inserted = [
+        0x5280_3308_u32,
+        0x1100_1108,
+        0x0b08_0100,
+        0xd65f_03c0,
+    ];
+    let build_side = |with_insertions: bool| -> Vec<u8> {
+        let mut code = Vec::new();
+        let mut symbols = Vec::new();
+        let mut push_fn = |name: Option<String>, insns: &[u32]| {
+            let off = code.len() as u64;
+            for w in insns {
+                code.extend_from_slice(&w.to_le_bytes());
+            }
+            if let Some(n) = name {
+                symbols.push((n, off, (insns.len() * 4) as u64));
+            }
+        };
+        push_fn(Some("anchor_top".into()), &anchor_top);
+        // 40 functions split across 2 duplicate code templates so Stage 2 (unique strict_hash)
+        // skips them, and > MAX_NEIGHBOUR_LIST (32) functions lie in the gap.
+        for i in 0..40 {
+            let nm = Some(format!("gap_{i:02}"));
+            if i % 2 == 0 {
+                push_fn(nm, &body_a);
+            } else {
+                push_fn(nm, &body_b);
+            }
+            if with_insertions && i == 19 {
+                for j in 0..3 {
+                    let mut uniq = inserted;
+                    uniq[1] += j << 10;
+                    push_fn(Some(format!("inserted_{j}")), &uniq);
+                }
+            }
+        }
+        push_fn(Some("anchor_bot".into()), &anchor_bot);
+        corpus::elf64(EM_AARCH64, &code, &symbols, Vec::new(), false).bytes
+    };
+    let scratch = Scratch::new("diff-large-unequal-gap");
+    let old = scratch.file("old.elf", &build_side(false));
+    let new = scratch.file("new.elf", &build_side(true));
+    let store = scratch.path().join("store");
+    let summary = zword(
+        &store,
+        &[
+            "diff",
+            old.to_str().unwrap(),
+            new.to_str().unwrap(),
+            "--no-names",
+            "--budget-ms",
+            "600000",
+        ],
+    );
+    let matched = summary["counts"]["matched"].as_u64().unwrap_or(0);
+    let added = summary["counts"]["added"].as_u64().unwrap_or(0);
+    assert!(
+        matched >= 40 && added <= 5,
+        "expected >=40 matched across large unequal gap with --no-names, got {summary}"
+    );
+}
+
+#[test]
+fn arm32_and_i386_sectionless_elf_builds_are_diffed() {
+    let scratch = Scratch::new("diff-arm32-i386");
+    let store = scratch.path().join("store");
+
+    // ARM32 ELF32 sectionless build: identical function + changed immediate.
+    let mut arm_old_code = corpus::ARM_CODE.to_vec();
+    arm_old_code.extend_from_slice(&0xe3a0_0007_u32.to_le_bytes()); // mov r0, #7
+    arm_old_code.extend_from_slice(&0xe12f_ff1e_u32.to_le_bytes()); // bx lr
+    let mut arm_new_code = corpus::ARM_CODE.to_vec();
+    arm_new_code.extend_from_slice(&0xe3a0_0009_u32.to_le_bytes()); // mov r0, #9
+    arm_new_code.extend_from_slice(&0xe12f_ff1e_u32.to_le_bytes()); // bx lr
+    let arm_old = scratch.file("arm_old.so", &corpus::elf_sectionless(false, false, 40, &arm_old_code));
+    let arm_new = scratch.file("arm_new.so", &corpus::elf_sectionless(false, false, 40, &arm_new_code));
+    for (path, code) in [(&arm_old, &arm_old_code), (&arm_new, &arm_new_code)] {
+        let mut raw = std::fs::read(path).unwrap();
+        raw[0x100..0x100 + code.len()].copy_from_slice(code);
+        std::fs::write(path, raw).unwrap();
+    }
+    let arm_batch = scratch.path().join("arm_batch.json");
+    let arm_diff = zword(
+        &store,
+        &[
+            "bindiff-batch",
+            "--old",
+            arm_old.to_str().unwrap(),
+            "--new",
+            arm_new.to_str().unwrap(),
+            "--max-decomp",
+            "4",
+            "--out",
+            arm_batch.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        matches!(arm_diff["status"].as_str(), Some("complete" | "partial")),
+        "{arm_diff}"
+    );
+    let arm_payload: Value = serde_json::from_str(&std::fs::read_to_string(&arm_batch).unwrap()).unwrap();
+    assert_eq!(arm_payload["architecture"], "arm", "{arm_payload}");
+    assert_eq!(arm_payload["summary"]["matched_count"], 2, "{arm_payload}");
+    assert_eq!(arm_payload["summary"]["identical_count"], 1, "{arm_payload}");
+    assert_eq!(arm_payload["summary"]["changed_count"], 1, "{arm_payload}");
+
+    // i386 ELF32 sectionless build.
+    let mut i386_code_old = corpus::I386_CODE[..12].to_vec();
+    i386_code_old.extend_from_slice(&[0xb8, 0x37, 0x13, 0x00, 0x00, 0xc3]); // mov eax, 0x1337; ret
+    let mut i386_code_new = corpus::I386_CODE[..12].to_vec();
+    i386_code_new.extend_from_slice(&[0xb8, 0x42, 0x42, 0x00, 0x00, 0xc3]); // mov eax, 0x4242; ret
+    let i386_old = scratch.file("x86_old.so", &corpus::elf_sectionless(false, false, 3, &i386_code_old));
+    let i386_new = scratch.file("x86_new.so", &corpus::elf_sectionless(false, false, 3, &i386_code_new));
+    for (path, code) in [(&i386_old, &i386_code_old), (&i386_new, &i386_code_new)] {
+        let mut raw = std::fs::read(path).unwrap();
+        raw[0x100..0x100 + code.len()].copy_from_slice(code);
+        std::fs::write(path, raw).unwrap();
+    }
+    let x86_batch = scratch.path().join("x86_batch.json");
+    let x86_diff = zword(
+        &store,
+        &[
+            "bindiff-batch",
+            "--old",
+            i386_old.to_str().unwrap(),
+            "--new",
+            i386_new.to_str().unwrap(),
+            "--max-decomp",
+            "4",
+            "--out",
+            x86_batch.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        matches!(x86_diff["status"].as_str(), Some("complete" | "partial")),
+        "{x86_diff}"
+    );
+    let x86_payload: Value = serde_json::from_str(&std::fs::read_to_string(&x86_batch).unwrap()).unwrap();
+    assert_eq!(x86_payload["architecture"], "i386", "{x86_payload}");
+    assert_eq!(x86_payload["summary"]["matched_count"], 2, "{x86_payload}");
+    assert_eq!(x86_payload["summary"]["identical_count"], 1, "{x86_payload}");
+    assert_eq!(x86_payload["summary"]["changed_count"], 1, "{x86_payload}");
+}
+
+#[test]
+fn macho_x86_64_diffs_and_encrypted_macho_is_unsupported() {
+    let scratch = Scratch::new("diff-macho-multiarch");
+    let store = scratch.path().join("store");
+
+    // Note: corpus::macho defines _main at +0 and _leaf at +16 (padding between functions).
+    let mut old_code = vec![0x55, 0x48, 0x89, 0xe5, 0xe8, 0x07, 0x00, 0x00, 0x00, 0x5d, 0xc3];
+    old_code.resize(16, 0x90);
+    old_code.extend_from_slice(&[0xb8, 0x37, 0x13, 0x00, 0x00, 0xc3]); // _leaf: mov eax, 0x1337; ret
+
+    let mut new_code = vec![0x55, 0x48, 0x89, 0xe5, 0xe8, 0x07, 0x00, 0x00, 0x00, 0x5d, 0xc3];
+    new_code.resize(16, 0x90);
+    new_code.extend_from_slice(&[0xb8, 0x42, 0x42, 0x00, 0x00, 0xc3]); // _leaf: mov eax, 0x4242; ret
+
+    let old_macho = scratch.file(
+        "old_x64.macho",
+        &corpus::macho(corpus::CPU_X86_64, 3, &old_code, None).bytes,
+    );
+    let new_macho = scratch.file(
+        "new_x64.macho",
+        &corpus::macho(corpus::CPU_X86_64, 3, &new_code, None).bytes,
+    );
+    let batch_out = scratch.path().join("batch.json");
+    let summary = zword(
+        &store,
+        &[
+            "bindiff-batch",
+            "--old",
+            old_macho.to_str().unwrap(),
+            "--new",
+            new_macho.to_str().unwrap(),
+            "--max-decomp",
+            "4",
+            "--out",
+            batch_out.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        matches!(summary["status"].as_str(), Some("complete" | "partial")),
+        "{summary}"
+    );
+    let payload: Value = serde_json::from_str(&std::fs::read_to_string(&batch_out).unwrap()).unwrap();
+    assert_eq!(payload["format"], "macho", "{payload}");
+    assert_eq!(payload["architecture"], "x86_64", "{payload}");
+    assert_eq!(payload["summary"]["changed_count"], 1, "{payload}");
+
+    // FairPlay encrypted Mach-O (cryptid = 1) must fail explicitly as unsupported.
+    let enc_macho = scratch.file(
+        "enc_arm64.macho",
+        &corpus::macho(corpus::CPU_ARM64, 0, &corpus::AARCH64_CODE, Some(1)).bytes,
+    );
+    let plain_arm64 = scratch.file(
+        "plain_arm64.macho",
+        &corpus::macho(corpus::CPU_ARM64, 0, &corpus::AARCH64_CODE, None).bytes,
+    );
+    let enc_reply = zword(
+        &store,
+        &["diff", enc_macho.to_str().unwrap(), plain_arm64.to_str().unwrap(), "--budget-ms", "600000"],
+    );
+    assert_eq!(enc_reply["status"], "unsupported", "{enc_reply}");
+    assert!(
+        enc_reply["message"].as_str().unwrap_or("").contains("encryption"),
+        "{enc_reply}"
+    );
+}

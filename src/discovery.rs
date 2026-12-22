@@ -113,6 +113,7 @@ pub enum DiscoveryScope {
     MachoSegmentsExcludingHeader,
     R5900InstructionSections,
     CellInstructionSections,
+    ElfInstructionSections,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -887,12 +888,16 @@ fn discover_core(
     }
     let bounded_macho = scope.is_some();
     let cell_sections = image.cell_code_ranges();
-    let scoped_elf_sections = cell_sections.or_else(|| image.r5900_code_ranges());
+    let r5900_sections = image.r5900_code_ranges();
+    let elf_sections = image.elf_code_ranges();
+    let scoped_elf_sections = cell_sections.or(r5900_sections).or(elf_sections);
     if let Some(sections) = scoped_elf_sections {
         scope = Some(if cell_sections.is_some() {
             DiscoveryScope::CellInstructionSections
-        } else {
+        } else if r5900_sections.is_some() {
             DiscoveryScope::R5900InstructionSections
+        } else {
+            DiscoveryScope::ElfInstructionSections
         });
         ranges = sections
             .iter()
@@ -914,6 +919,7 @@ fn discover_core(
         Some(hybrid) => hybrid_code::split_ranges(hybrid, &mut ranges, &mut warnings),
         None => Vec::new(),
     };
+    let unscoped_executable = executable.clone();
     let executable = if scoped_elf_sections.is_some() {
         &ranges
     } else {
@@ -1766,7 +1772,12 @@ fn discover_core(
         discovery.inferred_macho_data = screened.entries;
     }
     state.seed_objc_tail_stubs(&discovery.inferred_macho_data);
-    discovery.unexplored_ranges = unexplored(&ranges, &state.decoded);
+    let unexplored_base = if scope == Some(DiscoveryScope::ElfInstructionSections) {
+        &unscoped_executable
+    } else {
+        &ranges
+    };
+    discovery.unexplored_ranges = unexplored(unexplored_base, &state.decoded);
     discovery.decoded_instructions = state.decoded.len();
     discovery.decoded_bytes = state.decoded.bytes;
     discovery.candidates = state.candidates.into_values().collect();

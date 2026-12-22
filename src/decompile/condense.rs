@@ -89,6 +89,8 @@ pub struct Plan {
     /// Whether one of them copies Darwin's guard (`___stack_chk_guard`),
     /// not the one at `fs:0x28`.
     pub quiet_darwin_canary: bool,
+    /// Whether one of them copies AArch64's TLS guard (`tpidr_el0 + 0x28`).
+    pub quiet_aarch64_canary: bool,
     /// Stores of a call's stack argument left out of the text: the call
     /// shows the value.
     pub quiet_argument_stores: usize,
@@ -136,7 +138,7 @@ impl Plan {
     pub fn silent(&self, statement: &Stmt) -> bool {
         match statement {
             Stmt::MemJoin { .. } | Stmt::HiddenSave { .. } => true,
-            Stmt::Effect { value, .. } => self.is_quiet(*value),
+            Stmt::Effect { value, .. } | Stmt::Assign { value, .. } => self.is_quiet(*value),
             _ => false,
         }
     }
@@ -198,6 +200,31 @@ pub fn plan(
     use_types: bool,
     lane_loads: bool,
 ) -> Plan {
+    plan_with(
+        function,
+        calls,
+        tree,
+        convention,
+        use_types,
+        lane_loads,
+        false,
+        false,
+    )
+}
+
+/// As [`plan`], enabling `aarch64_tls` (`*(tpidr_el0 + 0x28)` canary) and
+/// `native_cleanups` (`PassSet::NATIVE_CLEANUPS`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with(
+    function: &Function,
+    calls: &CallTable,
+    tree: &Tree,
+    convention: Option<CallConvention>,
+    use_types: bool,
+    lane_loads: bool,
+    aarch64_tls: bool,
+    native_cleanups: bool,
+) -> Plan {
     let count = function.values.len();
     let mut planner = Planner {
         function,
@@ -223,8 +250,8 @@ pub fn plan(
     };
     planner.quiet_checks(convention);
     planner.quiet_probes();
-    planner.quiet_canary();
-    planner.quiet_argument_stores(convention, use_types);
+    planner.quiet_canary(aarch64_tls);
+    planner.quiet_argument_stores(convention, use_types, native_cleanups);
     planner.quiet_overwritten_stores(convention);
     planner.tally_nodes(&tree.nodes, 0);
     planner.folds(&tree.nodes, 0);
@@ -1039,7 +1066,12 @@ impl Planner<'_> {
     /// x64 frame, the cookie exclusive-or the stack pointer, uses the frame
     /// address as data, not as an address (`cookie_masks`), so it lets no
     /// callee reach the frame.
-    fn quiet_argument_stores(&mut self, convention: Option<CallConvention>, use_types: bool) {
+    fn quiet_argument_stores(
+        &mut self,
+        convention: Option<CallConvention>,
+        use_types: bool,
+        native_cleanups: bool,
+    ) {
         let function = self.function;
         let Some(sp) = convention.and_then(stack_pointer).and_then(|root| {
             function.vars.iter().position(
@@ -1117,6 +1149,7 @@ impl Planner<'_> {
                 .get(at)
                 .is_some_and(|&(range_start, _)| range_start < end)
         };
+        let mut quiet_load_candidates: Vec<ValueId> = Vec::new();
         let mut next_call: Vec<Option<ValueId>> = Vec::new();
         for block in &function.blocks {
             // The first call at or after each position of the block.
@@ -1177,7 +1210,10 @@ impl Planner<'_> {
                                     (arg.value == v
                                         || (convention == Some(CallConvention::M68kGcc)
                                             && super::emit::whole_byte_swap(function, v)
-                                                == Some(arg.value)))
+                                                == Some(arg.value))
+                                        || (native_cleanups
+                                            && super::calls::forward_frame_spill(function, sp, v)
+                                                .is_some_and(|(orig, _)| orig == arg.value)))
                                         && sp_at_call.checked_add(i64::from(place)) == Some(offset)
                                 }
                                 super::calls::ArgPlace::Register(_) => false,
@@ -1186,6 +1222,94 @@ impl Planner<'_> {
                 if shown {
                     self.plan.quiet[id as usize] = true;
                     self.plan.quiet_argument_stores += 1;
+                    if native_cleanups && matches!(function.value(v).op, Op::Load { .. }) {
+                        quiet_load_candidates.push(v);
+                    }
+                }
+            }
+        }
+        // Pass B (`PassSet::NATIVE_CLEANUPS`): quiet same-block frame spill
+        // stores whose values were folded into printed variadic calls and whose
+        // stack slots are no longer read by any non-quiet instruction.
+        if native_cleanups {
+            let mut variadic_spills: Vec<ValueId> = Vec::new();
+            for (id, value) in function.values.iter().enumerate() {
+                if matches!(value.op, Op::Call(_))
+                    && self.tree.kind.get(id) == Some(&Kind::Effect)
+                    && !self.plan.is_quiet(id as ValueId)
+                    && let Some(recovered) = self.calls.of_value(id as ValueId)
+                {
+                    variadic_spills.extend_from_slice(&recovered.variadic_spill_stores);
+                }
+            }
+            if !variadic_spills.is_empty() {
+                let mut quiet_loads: std::collections::HashSet<ValueId> =
+                    std::collections::HashSet::new();
+                for &load_id in &quiet_load_candidates {
+                    if !self.value_has_other_reader(load_id, &[]) {
+                        quiet_loads.insert(load_id);
+                        if self.tree.kind.get(load_id as usize) == Some(&Kind::Var) {
+                            self.plan.quiet[load_id as usize] = true;
+                        }
+                    }
+                }
+                let mut remaining_loaded: Vec<(i64, i64)> = Vec::new();
+                for (id, value) in function.values.iter().enumerate() {
+                    let vid = id as ValueId;
+                    if quiet_loads.contains(&vid) || self.plan.is_quiet(vid) {
+                        continue;
+                    }
+                    if matches!(value.op, Op::Intrinsic { .. })
+                        && let Some((addr, bytes)) = function.memory_read(vid, self.lane_loads)
+                        && self
+                            .tree
+                            .kind
+                            .get(id)
+                            .is_some_and(|kind| *kind != Kind::Skip)
+                        && let Some(offset) = entry_stack_offset(function, addr, sp)
+                    {
+                        remaining_loaded.push((offset, bytes));
+                    } else if let Op::Load { addr, .. } = &value.op
+                        && self
+                            .tree
+                            .kind
+                            .get(id)
+                            .is_some_and(|kind| *kind != Kind::Skip)
+                        && let Some(offset) = entry_stack_offset(function, *addr, sp)
+                    {
+                        remaining_loaded.push((offset, i64::from(value.bits.div_ceil(8))));
+                    }
+                }
+                let remaining_loaded = disjoint_ranges(remaining_loaded);
+                let remaining_overlaps = |offset: i64, bytes: i64| {
+                    let end = offset.saturating_add(bytes);
+                    let at = remaining_loaded
+                        .partition_point(|&(_, range_end)| range_end <= offset);
+                    remaining_loaded
+                        .get(at)
+                        .is_some_and(|&(range_start, _)| range_start < end)
+                };
+                variadic_spills.sort_unstable();
+                variadic_spills.dedup();
+                for spill_store in variadic_spills {
+                    if self.tree.kind.get(spill_store as usize) != Some(&Kind::Effect)
+                        || self.plan.is_quiet(spill_store)
+                    {
+                        continue;
+                    }
+                    let Op::Store { addr, v, .. } = function.value(spill_store).op else {
+                        continue;
+                    };
+                    let Some(offset) = entry_stack_offset(function, addr, sp) else {
+                        continue;
+                    };
+                    let bytes = i64::from(function.value(v).bits.div_ceil(8));
+                    if offset.saturating_add(bytes) <= lowest_escape
+                        && !remaining_overlaps(offset, bytes)
+                    {
+                        self.plan.quiet[spill_store as usize] = true;
+                        self.plan.quiet_argument_stores += 1;
+                    }
                 }
             }
         }
@@ -1279,15 +1403,54 @@ impl Planner<'_> {
         masks
     }
 
+    fn value_has_other_reader(&self, target: ValueId, allowed: &[ValueId]) -> bool {
+        let function = self.function;
+        let mut operands = Vec::new();
+        for (id, value) in function.values.iter().enumerate() {
+            let vid = id as ValueId;
+            if allowed.contains(&vid)
+                || self.plan.is_quiet(vid)
+                || self
+                    .tree
+                    .kind
+                    .get(id)
+                    .is_none_or(|kind| *kind == Kind::Skip)
+            {
+                continue;
+            }
+            match &value.op {
+                Op::Phi { inputs, .. } => {
+                    if inputs.iter().any(|&(_, input)| input == target) {
+                        return true;
+                    }
+                }
+                _ => {
+                    printed_operands(function, self.calls, vid, &mut operands);
+                    if operands.contains(&target) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for block in 0..function.blocks.len() as u32 {
+            operands.clear();
+            terminator_operands(function, self.calls, block, &mut operands);
+            if operands.contains(&target) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Mark the stores of the stack canary (`condense_canary`) whose slot
     /// nothing printed reads: its checks were folded under the assumption
     /// that the canary is intact.
-    fn quiet_canary(&mut self) {
+    fn quiet_canary(&mut self, aarch64_tls: bool) {
         let function = self.function;
         // The use-types layer: Darwin's guard, read through an import
         // pointer slot the names layer found (`Constants::import_source`).
         let darwin = self.calls.constants.import_source();
-        let slots = super::condense_canary::guard_slots_from(function, darwin);
+        let slots = super::condense_canary::guard_slots_from_with(function, darwin, aarch64_tls);
         if slots.is_empty() {
             return;
         }
@@ -1297,7 +1460,9 @@ impl Planner<'_> {
             .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
             .map(|sp| sp as VarId)
             .or_else(|| {
-                darwin.and_then(|_| super::condense_canary::darwin_stack_pointer(function))
+                (darwin.is_some() || aarch64_tls)
+                    .then(|| super::condense_canary::darwin_stack_pointer(function))
+                    .flatten()
             })
         else {
             return;
@@ -1323,8 +1488,39 @@ impl Planner<'_> {
                 self.plan.quiet[store as usize] = true;
                 self.plan.quiet_canary_stores += 1;
                 if let Op::Store { v, .. } = function.value(store).op {
-                    self.plan.quiet_darwin_canary |=
-                        !super::condense_canary::is_guard_load(function, v);
+                    if aarch64_tls
+                        && let Some((res_id, tuple_id)) =
+                            super::condense_canary::aarch64_tls_guard_tpidr(function, v)
+                    {
+                        self.plan.quiet_aarch64_canary = true;
+                        let add_id = match function.value(v).op {
+                            Op::Load { addr, .. } => addr,
+                            _ => v,
+                        };
+                        if !self.value_has_other_reader(v, &[store]) {
+                            if self.tree.kind.get(v as usize) == Some(&Kind::Var) {
+                                self.plan.quiet[v as usize] = true;
+                            }
+                            if !self.value_has_other_reader(add_id, &[v]) {
+                                if self.tree.kind.get(add_id as usize) == Some(&Kind::Var) {
+                                    self.plan.quiet[add_id as usize] = true;
+                                }
+                                let other_result = function.values.iter().enumerate().any(|(uid, val)| {
+                                    uid as ValueId != res_id
+                                        && !self.plan.is_quiet(uid as ValueId)
+                                        && self.tree.kind.get(uid) != Some(&Kind::Skip)
+                                        && matches!(val.op, Op::Result { of, .. } if of == tuple_id)
+                                });
+                                if !other_result && !self.value_has_other_reader(res_id, &[add_id]) {
+                                    self.plan.quiet[tuple_id as usize] = true;
+                                    self.plan.quiet[res_id as usize] = true;
+                                }
+                            }
+                        }
+                    } else {
+                        self.plan.quiet_darwin_canary |=
+                            !super::condense_canary::is_guard_load(function, v);
+                    }
                 }
             }
         }
